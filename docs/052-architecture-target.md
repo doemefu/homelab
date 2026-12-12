@@ -30,7 +30,7 @@ Internet
 +--------+----------+
          |
 +--------+-------------------------------------------+
-| K3s Cluster (raspi5 + raspi4)  namespace: apps     |
+| K3s Cluster (raspi5 + mba1/mba2) namespace: apps   |
 |                                                    |
 |  +-------------+  +---------------+  +----------+  |
 |  | auth-service|  | device-service|  |  data-   |  |
@@ -374,7 +374,7 @@ cd terrarium-auth-service
 
 ### Production (K3s on Raspberry Pi)
 
-- **Cluster:** K3s (raspi5 as control-plane, raspi4 as worker) — **already running**
+- **Cluster:** K3s (raspi5 as control-plane, mba1 and mba2 as workers; raspi4 left on 2026-12-12) — **already running**
 - **Namespace:** `apps`
 - **Ingress:** Cloudflare Tunnel (TLS at edge, no K8s Ingress resources)
 - **Storage:** Longhorn (RF=2) for PostgreSQL and InfluxDB PVCs; daily local Longhorn snapshots + manual app-data dumps to the operator's Mac (`DEPLOYMENT.md` "App-data backups to the operator's Mac", #64)
@@ -397,7 +397,7 @@ cd terrarium-auth-service
 | mcp-hub | 128-320Mi | 50-1000m | Own repo (080 §9.6) |
 | **Total** | **~838-1340Mi** | **~310-2250m** | |
 
-Fits comfortably on raspi5 (8GB) + raspi4 (4GB) with K3s overhead (~500Mi).
+Fits comfortably on raspi5 (8GB) + mba1/mba2 (8GB each) with K3s overhead (~500Mi).
 
 ---
 

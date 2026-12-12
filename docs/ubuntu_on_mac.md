@@ -694,10 +694,9 @@ Das Playbook:
 # Vom lokalen Rechner mit bestehendem KUBECONFIG:
 kubectl get nodes -o wide
 
-# Erwartete Ausgabe (alle 4 Nodes):
+# Erwartete Ausgabe (alle 3 Nodes):
 # NAME     STATUS   ROLES                  AGE   VERSION
 # raspi5   Ready    control-plane,master   ...   v1.32.13+k3s1
-# raspi4   Ready    <none>                 ...   v1.32.13+k3s1
 # mba1     Ready    <none>                 ...   v1.32.13+k3s1
 # mba2     Ready    <none>                 ...   v1.32.13+k3s1
 

@@ -32,7 +32,6 @@ Dieses Repository ist die **vollständige Infrastructure-as-Code Grundlage** fü
 | Hostname | Hardware            | Arch  | RAM  | k3s-Rolle             | Besonderheiten              |
 |----------|---------------------|-------|------|-----------------------|-----------------------------|
 | `raspi5` | Raspberry Pi 5      | arm64 | 8 GB | Control-Plane + Worker | Backup-Target (USB/SSD)    |
-| `raspi4` | Raspberry Pi 4      | arm64 | 4 GB | Worker                | —                           |
 | `mba1`   | MacBook Air 2020 i5 | amd64 | 8 GB | Worker                | T2-Chip, Lid-close-Fix, Quad-Core |
 | `mba2`   | MacBook Air 2019 i5 | amd64 | 8 GB | Worker                | T2-Chip, Lid-close-Fix, Dual-Core |
 

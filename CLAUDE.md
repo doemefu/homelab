@@ -46,7 +46,7 @@ Infrastructure-as-Code for the doemefu homelab k3s cluster (Raspberry Pis + MacB
 
 ## Cluster context (quick reference)
 
-- k3s v1.32.13+k3s1 (containerd 2.1.5): control plane `raspi5` (arm64, 192.168.1.61), workers `raspi4` (arm64), `mba1`/`mba2` (amd64). Ubuntu 24.04.
+- k3s v1.32.13+k3s1 (containerd 2.1.5): control plane `raspi5` (arm64, 192.168.1.61), workers `mba1`/`mba2` (amd64); `raspi4` left the cluster on 2026-12-12. Ubuntu 24.04.
 - Namespaces: `apps`, `platform` (cert-manager, cloudflared), `monitoring` (kube-prometheus-stack), `longhorn-system` (Longhorn, replication 2; `daily-snapshot` 02:00 local-only; Prometheus TSDB PVC excluded into the `metrics` group, which trims nightly instead of snapshotting (#101, #106); no BackupTarget — app data is dumped manually to the operator's Mac, restic 03:00 on raspi5 covers k3s config/token + a SQLite datastore copy — #64), `flux-system` (Flux CD image automation).
 - `apps` workloads: auth-service, device-service, furchert-ch, data-service, mcp-hub, open-webui, litellm, n8n, postgresql (pgvector), influxdb2, mosquitto — see hostnames/ports in `DEPLOYMENT.md`.
 - Ingress: Traefik (bundled with k3s) + cert-manager (Let's Encrypt). External access only via Cloudflare Tunnel.

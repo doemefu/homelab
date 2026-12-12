@@ -8,7 +8,7 @@
 # ansible_ssh_private_key_file (group_vars/all.yml) at that path: IdentitiesOnly=yes offers only that
 # key. If yours lives elsewhere, add -e ansible_ssh_private_key_file=<path>.
 #
-# raspi4, mba1 and mba2 have no tunnel hostname (cf_ingress_body in 40_platform.yml routes only
+# mba1 and mba2 have no tunnel hostname (cf_ingress_body in 40_platform.yml routes only
 # ssh.furchert.ch). Off-LAN they need the SSH jump config from DEPLOYMENT.md "Off-LAN kubectl /
 # Ansible Access" (ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf ..."), with this inventory or hosts.yml.
 #
@@ -25,8 +25,6 @@ all:
             -o ProxyCommand="cloudflared access ssh --hostname ssh.furchert.ch"
     k3s_agent:
       hosts:
-        raspi4:
-          ansible_host: 192.168.1.163
         mba1:
           ansible_host: 192.168.1.66
         mba2:

@@ -415,7 +415,7 @@ spec:
 
 ### Replication Notes
 
-With 4 nodes (raspi5, raspi4, mba1, mba2) and RF=2:
+With 3 nodes (raspi5, mba1, mba2) and RF=2:
 - Each Longhorn volume has 2 replicas on different nodes
 - If 1 node goes offline, volumes degrade to RF=1 (still functional)
 - Longhorn automatically rebuilds replicas when the node rejoins
@@ -581,7 +581,7 @@ All incoming connections are **denied by default**. Only LAN-originating traffic
 
 | Architecture | Nodes | Role |
 |--------------|-------|------|
-| `linux/arm64` | raspi5, raspi4 | Control-plane + Workers |
+| `linux/arm64` | raspi5 | Control-plane + Worker |
 | `linux/amd64` | mba1, mba2 | Workers |
 
 ### Image Requirements
@@ -643,7 +643,7 @@ affinity:
 
 ### Baseline Resource Template
 
-For ARM64 Pi hardware (raspi5: 8GB, raspi4: 4GB):
+For ARM64 Pi hardware (raspi5: 8GB):
 
 ```yaml
 resources:

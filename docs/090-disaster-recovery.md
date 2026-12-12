@@ -31,7 +31,7 @@ component use the newest run whose `MANIFEST.txt` row reads `OK`, after
 
 | # | Scenario | What is lost | Recovery path | RTO (estimate) | Data loss |
 |---|----------|--------------|---------------|----------------|-----------|
-| S1 | One worker disk dies (raspi4, mba1 or mba2) | that node's OS and Longhorn replicas | §3.1 | 1–2 h | none (replication 2) |
+| S1 | One worker disk dies (mba1 or mba2) | that node's OS and Longhorn replicas | §3.1 | 1–2 h | none (replication 2) |
 | S2 | raspi5's SD card dies, workers intact | control plane, datastore, restic repo, raspi5's Longhorn replicas (the join token survives: it comes from the encrypted variable `k3s_token`) | §3.2 | 2–4 h | cluster state back to the last Mac restic copy (or the last 03:00 run if the card is still readable) |
 | S3 | Whole cluster lost, Mac intact (e.g. all disks wiped) | everything in the cluster | §3.3 | about 1 day | app data back to the newest `OK` dump per component |
 | S4a | A Longhorn volume is damaged, at least one replica intact | that volume's current data | revert to a Longhorn snapshot of that volume (Longhorn UI → Volume → Snapshots) | < 1 h | back to the snapshot (≤ 24 h) |
@@ -100,7 +100,7 @@ fresh node and bump the pattern first.
 A restored datastore would point at Longhorn volumes that no longer exist, so build a **fresh**
 cluster and restore application data from the Mac dumps.
 
-1. Reinstall all four nodes; `00_bootstrap.yml` per node.
+1. Reinstall all three nodes; `00_bootstrap.yml` per node.
 2. `10_base.yml`, `20_k3s.yml`, `30_longhorn.yml`.
 3. `40_platform.yml`, `41_monitoring.yml`.
 4. `50_apps_infra.yml` (PostgreSQL, InfluxDB, mosquitto) — then restore their data **before** any
