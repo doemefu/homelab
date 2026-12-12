@@ -178,11 +178,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | data-service | `data-service.apps.svc.cluster.local` | 8082 | Deployed, Flux-managed (no tunnel route) |
 | mcp-hub | `mcp-hub.apps.svc.cluster.local` | 8083 | Deployed, Flux-managed; public as `mcp.furchert.ch` |
 
-### Home Assistant
-
-| Service | Node Access | Notes |
-|---------|-------------|-------|
-| Home Assistant | `http://<node-ip>:8123` | hostNetwork, direct node port access |
+> Home Assistant was removed from the cluster on 2026-12-12 (a separate install outside the cluster replaces it).
 
 ---
 

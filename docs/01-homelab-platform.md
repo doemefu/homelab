@@ -69,7 +69,7 @@ Die **Rolle** (Control-Plane vs. Worker) wird einmalig in `hosts.yml` via Gruppe
 ## Scope
 
 ### In Scope
-- Ansible: Base OS, Hardening, Storage Mounts, k3s, MBA-spezifische Tweaks (Home Assistant runs in k3s, no Docker)
+- Ansible: Base OS, Hardening, Storage Mounts, k3s, MBA-spezifische Tweaks (no Docker)
 - k3s: 1 Control-Plane (Pi5) + 3 Worker, beliebig erweiterbar
 - Storage: Longhorn als Default StorageClass (Replication Factor 2)
 - Ingress/TLS: Traefik + cert-manager
@@ -190,12 +190,12 @@ homelab/                         ← GitHub Repo Root
 │   │       ├─ k3s_server.yml    ← Control-Plane spezifisch
 │   │       ├─ k3s_agent.yml     ← Worker spezifisch
 │   │       ├─ mac.yml           ← MBA-spezifische Overrides
-│   │       └─ docker_hosts.yml  ← HA-Node (never used: Home Assistant runs in k3s)
+│   │       └─ docker_hosts.yml  ← HA-Node (never used: Home Assistant now runs as an external install outside this cluster)
 │   ├─ roles/
 │   │   ├─ base/                 ← OS, User, SSH, NTP, unattended-upgrades
 │   │   ├─ hardening/            ← UFW, fail2ban, SSH hardening
 │   │   ├─ storage/              ← Mount-Points, Restic-Setup
-│   │   ├─ docker/               ← never built (Home Assistant runs in k3s)
+│   │   ├─ docker/               ← never built (Home Assistant now runs as an external install outside this cluster)
 │   │   ├─ k3s/                  ← k3s install (server + agent, idempotent)
 │   │   ├─ longhorn_prereqs/     ← open-iscsi, nfs-common, Kernel-Module
 │   │   ├─ observability_agent/  ← Node Exporter

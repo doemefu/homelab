@@ -28,7 +28,7 @@ Repo-specific additions for the `homelab-workflow` agents (Ansible + k3s + Helm 
 - Never touch `*.sops.*`, `*.age`, or any `*secret*`/`*key*`/`*token*` file. Do not touch the secrets section of `infra/inventory/group_vars/all.yml` without explicit instruction. The age key stays outside the repo.
 - Do not change the Longhorn replication factor below 2.
 - Resource limits are required on all workloads in the `apps` namespace; no `cluster-admin` for app ServiceAccounts; no cross-namespace dependencies from `apps`.
-- Out of scope: Multi-Control-Plane HA, service mesh (Istio/Linkerd), ArgoCD. Code and deployments of apps owned by other repos (auth-service, device-service, furchert-ch, ...) belong in those repos; this repo keeps the platform scaffolding and the manifests of the apps it deploys itself (n8n, litellm, open-webui, Home Assistant).
+- Out of scope: Multi-Control-Plane HA, service mesh (Istio/Linkerd), ArgoCD. Code and deployments of apps owned by other repos (auth-service, device-service, furchert-ch, ...) belong in those repos; this repo keeps the platform scaffolding and the manifests of the apps it deploys itself (n8n, litellm, open-webui).
 - If `INTERFACES.md` is ambiguous or a new contract is needed, ask the architect before guessing. After reviewer approval, involve devops if the rollout is affected (new secret, new playbook step, new Flux bundle).
 
 ## reviewer

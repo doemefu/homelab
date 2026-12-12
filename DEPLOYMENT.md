@@ -2033,7 +2033,7 @@ Two layers, both in playbook 50: phase 0 makes the broker reachable from inside 
   `hardening_ufw_lan_ports` alone would leave the existing rule in place.
 
 In-cluster clients keep working: device-service and mosquitto-exporter use `mosquitto.apps.svc.cluster.local:1883`,
-and Home Assistant (`hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`) resolves the same name.
+and Home Assistant (`hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`) resolves the same name (in-cluster HA removed 2026-12-12).
 
 #### Phase 0: pre-checks (owner, before the playbook runs)
 
