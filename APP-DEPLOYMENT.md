@@ -161,7 +161,7 @@ spec:
 
 ### Replication Behavior
 
-With 4 nodes (raspi5, raspi4, mba1, mba2) and RF=2:
+With 3 nodes (raspi5, mba1, mba2) and RF=2:
 - Each Longhorn volume has 2 replicas on different nodes
 - If 1 node goes offline, volumes **degrade to RF=1** (still functional)
 - Longhorn **automatically rebuilds** replicas when the node rejoins
@@ -215,7 +215,6 @@ kubectl top pods -n apps
 **Check node capacity**:
 ```bash
 kubectl describe node raspi5 | grep -A 5 Allocatable
-kubectl describe node raspi4 | grep -A 5 Allocatable
 kubectl describe node mba1 | grep -A 5 Allocatable
 kubectl describe node mba2 | grep -A 5 Allocatable
 ```
@@ -228,7 +227,7 @@ kubectl describe node mba2 | grep -A 5 Allocatable
 
 | Architecture | Nodes | Role |
 |--------------|-------|------|
-| `linux/arm64` | raspi5 (8GB), raspi4 (4GB) | Control-plane + Workers |
+| `linux/arm64` | raspi5 (8GB) | Control-plane + Worker |
 | `linux/amd64` | mba1 (8GB), mba2 (8GB) | Workers |
 
 ### Image Requirements

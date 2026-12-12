@@ -66,7 +66,7 @@ This document is the **complete project plan** for migrating the Terrarium IoT m
 | MQTT broker | Self-hosted Mosquitto in the cluster (with auth + ACL) | Replaces external school broker. Deployed and managed by IaC repo. |
 | MQTT topics | Can be redesigned | Not locked to legacy `terra1/SHT35/data` structure. Will be defined during device-service design. |
 | Local dev | Develop against cluster | No Docker Compose. Services run locally via `mvnw spring-boot:run`, connect to cluster services via port-forward or direct IP. |
-| Deployment target | K3s cluster (raspi5 + raspi4), already running | Namespace `apps`. Cloudflare Tunnel for external access. Longhorn for storage. |
+| Deployment target | K3s cluster (raspi5 + mba1 + mba2), already running | Namespace `apps`. Cloudflare Tunnel for external access. Longhorn for storage. |
 | Secrets | SOPS + age (via IaC repo) | No plaintext secrets in git. |
 | Existing code | Archive `auth-service` + `user-management-service` to `archive/` | Spring Authorization Server is being replaced. User entity/patterns are ported to new auth-service. |
 
@@ -79,7 +79,8 @@ The K3s cluster is fully operational:
 | Node | Role | Arch | Status |
 |------|------|------|--------|
 | raspi5 | Control-Plane + Worker | arm64, 8GB | Ready |
-| raspi4 | Worker | arm64, 4GB | Ready |
+| mba1 | Worker | amd64, 8GB | Ready |
+| mba2 | Worker | amd64, 8GB | Ready |
 
 Running platform services:
 - Traefik (ingress), cert-manager (TLS), cloudflared (Cloudflare Tunnel)

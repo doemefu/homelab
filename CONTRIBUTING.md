@@ -283,7 +283,7 @@ line's index digest is the actual source of truth).
 **Bumping a digest (whether moving to a new tag, or re-verifying the current one):**
 
 1. Resolve the **multi-arch index digest** — never a per-platform one, since this
-   cluster mixes arm64 (raspi5, raspi4) and amd64 (mba1, mba2) nodes — and confirm
+   cluster mixes arm64 (raspi5) and amd64 (mba1, mba2) nodes — and confirm
    both architectures are present, per INTERFACES.md § 11 "Multi-Architecture
    Interface" (`docker buildx imagetools inspect <repo>:<tag>`; its top "Digest:"
    line is the index digest to use in `repo:tag@sha256:<digest>`). If either

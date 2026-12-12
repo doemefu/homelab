@@ -19,7 +19,7 @@
 # Longhorn ist Default StorageClass — kein storageClassName Key nötig.
 # Hinweis: PVC-Resize nur via kubectl patch möglich (Helm kann StatefulSet-PVCs nicht resizen).
 #
-# Ressourcen: bewusst konservativ für ARM64 Pi-Hardware (raspi5: 8GB, raspi4: 4GB).
+# Ressourcen: bewusst konservativ für ARM64 Pi-Hardware (raspi5: 8GB).
 #
 # Alert triage (#68): k3s runs kube-controller-manager, kube-scheduler, and kube-proxy
 # embedded in the k3s server/agent process, bound to 127.0.0.1 by default (no
@@ -989,8 +989,9 @@ prometheus:
     # arm64-only is intentional, not a resource-sizing constraint:
     # when Prometheus' Longhorn PVC follows the pod onto an MBA (amd64) node it
     # triggers a Longhorn Multi-Attach deadlock on subsequent rescheduling. Pinning
-    # to the arm64 Pis (raspi5 + raspi4) keeps the PVC stable. Trade-off: if both
-    # Pis are simultaneously Unschedulable, Prometheus stays Pending.
+    # to the arm64 node keeps the PVC stable. raspi5 is the only arm64 node since raspi4 left
+    # the cluster (2026-12-12). Trade-off: Prometheus stays Pending whenever raspi5 is
+    # Unschedulable (drain, reboot, upgrade).
     # See commit d51b6c6 for the original incident.
     nodeSelector:
       kubernetes.io/arch: arm64
@@ -1004,7 +1005,7 @@ prometheus:
               storage: 20Gi
     # Memory limit 1536Mi (was 1Gi, #284): before #284 the process RSS peaked at 1009 Mi in 7 days
     # (140k head series), one compaction away from an OOM kill. Rolling kube-state-metrics and
-    # node-exporter re-creates ~14k series for a few hours. raspi4 (4 GB) had ~1.8 GB free.
+    # node-exporter re-creates ~14k series for a few hours. raspi4 (4 GB, since removed) had ~1.8 GB free.
     resources:
       requests:
         cpu: 200m

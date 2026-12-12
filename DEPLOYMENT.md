@@ -10,13 +10,19 @@ Before starting any deployment or upgrade, verify:
 
 ### Infrastructure Requirements
 
-- [ ] All 4 nodes reachable per `infra/inventory/hosts.yml`:
+- [ ] All 3 nodes reachable per `infra/inventory/hosts.yml`:
   - `raspi5` (192.168.1.61) — Control-Plane + Worker
-  - `raspi4` (192.168.1.163) — Worker
   - `mba1` (192.168.1.66) — Worker
   - `mba2` (192.168.1.16) — Worker
 - [ ] Stable IPs (static or DHCP-reserved)
 - [ ] LAN connectivity between all nodes
+
+> **Node removal: raspi4 (2026-12-12).** `raspi4` (Raspberry Pi 4, 192.168.1.163) left the cluster
+> on 2026-12-12: its Longhorn replicas were evicted, the node was drained and deleted, and the k3s
+> agent was uninstalled. Reason: the Pi is repurposed for an external Home Assistant install. The
+> cluster is now `raspi5` (control plane, arm64) plus `mba1` and `mba2` (amd64 workers). The
+> operator's local `infra/inventory/hosts.yml` (gitignored) must drop `raspi4` too. Older sections
+> below that mention raspi4 are dated records of the four-node period.
 
 ### Local Tooling
 
@@ -178,14 +184,14 @@ between nodes for no benefit.
    upgraded.
 3. Keep the previous binary on every node before touching it:
    `ssh ansible@<ip> 'sudo cp -a /usr/local/bin/k3s /usr/local/bin/k3s-<old-version>'`.
-4. raspi5 first, then the agents one at a time (raspi4, mba1, mba2), each with a `--check` run first.
+4. raspi5 first, then the agents one at a time (mba1, mba2), each with a `--check` run first.
    Use `--check` without `--diff` for this playbook (see "Join token and admin kubeconfig").
 
 ```bash
 ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5 --check
 ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5
 kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2 min
-# then the same two commands with --limit raspi4, mba1, mba2 — one node at a time, wait for Ready
+# then the same two commands with --limit mba1, mba2 — one node at a time, wait for Ready
 ```
 
 5. When the bundled Traefik chart changes (it does with v1.32.13), apply the Traefik values right after
@@ -535,6 +541,14 @@ kubectl get volumes -n longhorn-system
 kubectl get storageclass
 ```
 
+#### Known constraint: single-replica Prometheus volume (since 2026-12-12)
+
+With raspi4 gone, the Prometheus TSDB volume (20 Gi, `metrics` group) runs with
+`numberOfReplicas=1`. No node except mba1 has room for a second 20 Gi replica under Longhorn's
+25 % minimal-available rule. Losing the node that holds that replica loses the metrics history. This is
+acceptable (14-day cache, excluded from snapshots), but it is a deviation from the replication-2
+default and tracked as a follow-up.
+
 #### Longhorn UI (Internal Only)
 
 ```bash
@@ -554,7 +568,7 @@ top: `influx backup` stages a full copy of the InfluxDB data (164 KB today — L
 
 ```bash
 # Check free space on root (min 10GB recommended)
-ansible raspi5,raspi4 -m command -a "df -h /"
+ansible raspi5 -m command -a "df -h /"
 
 # Check Longhorn node storage status in UI
 # http://localhost:8080 -> Node
@@ -641,7 +655,7 @@ The Prometheus TSDB PVC
 (`prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0`,
 namespace `monitoring`, 20 Gi, retention 14 d) is excluded from `daily-snapshot`: its TSDB
 rewrites blocks constantly, so the snapshot chain reached 46 G (7 snapshots = 40.7 G) and filled
-raspi4's 58 G SD card, causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
+raspi4's 58 G SD card (raspi4 left the cluster on 2026-12-12), causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
 snapshot protection needed.
 
 - **Mechanism:** `infra/playbooks/41_monitoring.yml` labels the PVC
@@ -772,7 +786,7 @@ kc() { kubectl --request-timeout=20s "$@"; }   # on the LAN (default KUBECONFIG)
 **Check (read-only, all nodes).** Compares every engine process with the newest `iscsid` process on its node.
 
 ```bash
-for ip in 192.168.1.61 192.168.1.163 192.168.1.66 192.168.1.16; do
+for ip in 192.168.1.61 192.168.1.66 192.168.1.16; do
   echo "== $ip"
   ssh "${SSH_CFG[@]}" -o ConnectTimeout=30 "ansible@$ip" 'bash -s' <<'EOF'
 now=$(date +%s); newest=0
@@ -1091,14 +1105,14 @@ Always pair `~/.ssh/homelab` with `IdentitiesOnly yes` (`-o IdentitiesOnly=yes` 
 
 #### Update Ingress List
 
-SSH ingress is configured in `infra/playbooks/40_platform.yml`. To add raspi4 SSH:
+SSH ingress is configured in `infra/playbooks/40_platform.yml`. To add SSH for another node (example: mba1):
 
 ```yaml
 ingress:
   - hostname: "ssh.furchert.ch"
     service: "ssh://192.168.1.61:22"
-  - hostname: "ssh-raspi4.furchert.ch"
-    service: "ssh://192.168.1.163:22"
+  - hostname: "ssh-mba1.furchert.ch"
+    service: "ssh://192.168.1.66:22"
   - service: "http_status:404"
 ```
 
@@ -1858,13 +1872,13 @@ in `monitoring` (`privileged: true`, `hostPID: true`, host mounts `/sys/fs/cgrou
 | DaemonSet, headless Service, ServiceMonitor, NetworkPolicy (ingress only from Prometheus on TCP 80) | `cluster/monitoring/coroot-node-agent/`, applied by `41_monitoring.yml` (no Helm chart; the chart is stale) |
 | Alert rules `NetmonNewExternalDestination`, `CorootNodeAgentDown` | `cluster/values/kube-prometheus-stack.yaml` → `additionalPrometheusRulesMap.homelab-netmon-egress` |
 | Image | `ghcr.io/coroot/coroot-node-agent:1.35.10@sha256:…` (index digest in the manifest comment; bumped by hand) |
-| Spike gate | node label `homelab.furchert.ch/coroot-node-agent=enabled`, managed by `41_monitoring.yml` from `coroot_node_agent_nodes` (default: all four nodes `[raspi5, mba1, mba2, raspi4]` since 2026-09-25) |
+| Spike gate | node label `homelab.furchert.ch/coroot-node-agent=enabled`, managed by `41_monitoring.yml` from `coroot_node_agent_nodes` (default: all three nodes `[raspi5, mba1, mba2]`; raspi4 was in the list from 2026-09-25 until it left the cluster on 2026-12-12) |
 
 **The gate.** The DaemonSet only schedules on labelled nodes. `41_monitoring.yml` labels exactly
 the nodes in `coroot_node_agent_nodes` and **removes** the label from every other node, so the
 play variable is the source of truth: nodes missing from the list lose the label on the next run.
-The default covers all four nodes, `[raspi5, mba1, mba2, raspi4]`, since 2026-09-25. raspi5 and
-mba1 ran the spike, mba2 joined on 2026-09-24, and raspi4 joined on 2026-09-25. With an empty list
+The default covers all three nodes, `[raspi5, mba1, mba2]` (raspi4 joined on 2026-09-25 and left the
+cluster on 2026-12-12). raspi5 and mba1 ran the spike, mba2 joined on 2026-09-24. With an empty list
 (`-e '{"coroot_node_agent_nodes": []}'`) the DaemonSet runs 0 pods and neither rule fires.
 
 **Memory options (researched 2026-09-24 against the v1.35.10 source; none applied).** The startup
@@ -2073,7 +2087,7 @@ A second run of either playbook reports no change for these tasks.
 ```bash
 kubectl -n apps get svc mosquitto -o jsonpath='{.spec.type}{"\n"}'          # ClusterIP
 kubectl -n kube-system get pods -o name | grep svclb-mosquitto || echo "no svclb pods"
-for n in raspi5 raspi4 mba1 mba2; do ssh "$n" 'sudo ufw status | grep -w 1883 || echo "no 1883 rule"'; done
+for n in raspi5 mba1 mba2; do ssh "$n" 'sudo ufw status | grep -w 1883 || echo "no 1883 rule"'; done
 kubectl -n apps logs deploy/device-service --tail=200 | grep -i mqtt | tail -5   # still connected
 # from the Mac on the LAN: the broker no longer answers on a node IP
 nc -vz -w 3 192.168.1.61 1883 || echo "closed (expected)"
@@ -4093,7 +4107,7 @@ If the pod was rolled anyway (the uid changed), PostgreSQL restarts from the sam
 
 `kc -n apps get pods`, data-service `/actuator/health`, the PostgreSQL panels in Grafana, no new alerts. Record the sizes, the P3 headroom and the timeline in homelab#359 and homelab-data-service#57, delete the `pre-expand-359` snapshot a few days later, and update the spec wording (docs/100-web-analytics.md §7.3 and R6 still say "5 Gi").
 
-**Residual risks.** (1) If an mba node is lost for a long time, Longhorn rebuilds the second replica, possibly onto an SD-card node (raspi5 or raspi4) with little headroom; node or disk tags for Longhorn are a separate issue. (2) Block-level usage is larger than the filesystem usage because the 7 daily snapshots keep their blocks and trim never touches valid snapshots; the size reduction work is homelab-data-service#57. (3) Follow-up (checkbox on homelab#359): a PVC filesystem alert keyed on `kubelet_volume_stats_*`, not on the Longhorn actual size.
+**Residual risks.** (1) If an mba node is lost for a long time, Longhorn rebuilds the second replica, possibly onto an SD-card node (raspi5; raspi4 until 2026-12-12) with little headroom; node or disk tags for Longhorn are a separate issue. (2) Block-level usage is larger than the filesystem usage because the 7 daily snapshots keep their blocks and trim never touches valid snapshots; the size reduction work is homelab-data-service#57. (3) Follow-up (checkbox on homelab#359): a PVC filesystem alert keyed on `kubelet_volume_stats_*`, not on the Longhorn actual size.
 
 ### Backup & rollback for image updates (Open WebUI, LiteLLM, n8n, PostgreSQL, cloudflared)
 
