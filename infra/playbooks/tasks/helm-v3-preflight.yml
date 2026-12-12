@@ -1,6 +1,6 @@
 ---
 # Helm v3 pre-flight (#36), imported as pre_tasks by every playbook that drives Helm
-# (30_longhorn, 40_platform, 41_monitoring, 50_apps_infra, 51_homeassistant).
+# (30_longhorn, 40_platform, 41_monitoring, 50_apps_infra).
 # helm_binary is whatever `helm` is first on the controller's PATH (group_vars/all.yml). The
 # playbooks are written and tested against Helm 3: kubernetes.core 6.5.0 can drive Helm 4, but its
 # helm module documents different defaults for Helm v4 (e.g. server-side apply), and 40/41 also call

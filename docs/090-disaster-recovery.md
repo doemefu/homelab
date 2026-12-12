@@ -87,7 +87,7 @@ fresh node and bump the pattern first.
 5. Check: `kubectl get nodes`, `kubectl get pods -A`. Re-run only the **playbooks** whose objects
    may have changed since the snapshot — `30_longhorn.yml` (recurring jobs live in the datastore),
    `40_platform.yml`, `41_monitoring.yml`,
-   `50_apps_infra.yml`, `59_app_services.yml`, `51_homeassistant.yml` … `55_club_mcp.yml` — **no
+   `50_apps_infra.yml`, `59_app_services.yml`, `52_n8n.yml` … `55_club_mcp.yml` — **no
    data restores** (the volumes on the workers are newer than any dump). Flux restores its own apps.
 6. Longhorn: the restored datastore can describe replicas that the workers have rebuilt since the
    snapshot. Check `kubectl -n longhorn-system get volumes.longhorn.io` and
@@ -109,7 +109,7 @@ cluster and restore application data from the Mac dumps.
    paths", "InfluxDB restore"), mosquitto from `mosquitto.db` (copy it into the `mosquitto` data
    volume while the pod is scaled to 0, like the PVC archives).
 5. `59_app_services.yml` (app Secrets, databases, roles; recreates the empty `mcp_hub` database).
-6. `51_homeassistant.yml`, `52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`,
+6. `52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`,
    `55_club_mcp.yml`; restore the n8n and Open WebUI PVC archives (`DEPLOYMENT.md` "Restore
    paths") and the Grafana archive (same helper-pod pattern as "App-data backups to the operator's
    Mac (#64)", restore test (b), but into the live volume — no runbook yet, §4).
@@ -137,7 +137,6 @@ cluster and restore application data from the Mac dumps.
 |-----|--------|----------------------------------|
 | Nothing is off-site | S8 loses every byte of data | #161 (SSD + off-site target) |
 | The age key has one copy (on the Mac) | S5 without escrow = every encrypted variable re-created by hand, all credentials rotated | §5, owner step |
-| Home Assistant's config volume is not in `backup-app-data.sh` | S3/S4b lose the Home Assistant setup; only local Longhorn snapshots exist | add a `homeassistant` component to the script (follow-up) |
 | App-data dumps are manual and can be partial | RPO for S3/S4b is weeks; a component may have no recent `OK` dump | run at least every 4 weeks (with `--quiesce`); freshness alert of #301 |
 | The restic copy on the Mac is manual | RPO for S2 is the age of the last copy | run at least every 4 weeks; freshness alert of #301 |
 | Longhorn snapshots are local only | they die with the replicas | none planned (no BackupTarget, owner decision 2026-09-08) |

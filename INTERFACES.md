@@ -14,7 +14,7 @@ This document defines all **integration interfaces** this infrastructure platfor
 | **Public URL Interface** | External clients, end users | Public hostnames routed via Cloudflare Tunnel | `infra/playbooks/40_platform.yml` |
 | **Internal Service Discovery** | In-cluster workloads | Kubernetes DNS: `<service>.<namespace>.svc.cluster.local` | Kubernetes Service objects |
 | **GitOps Interface (Flux)** | App repositories (auth-service, device-service, furchert-ch, data-service, mcp-hub) | Flux reconciliation from `cluster/apps/<app>/` | `cluster/apps/`, `cluster/flux-system/apps-sync.yaml` |
-| **Ansible App Interface** | Ansible-managed apps (n8n, LiteLLM, Open WebUI, Home Assistant) | Playbook-applied manifests from `cluster/apps/<app>/` (n8n, LiteLLM, Open WebUI) or Helm values from `cluster/values/` (Home Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`, `51_homeassistant.yml`, `59_app_services.yml` |
+| **Ansible App Interface** | Ansible-managed apps (n8n, LiteLLM, Open WebUI) | Playbook-applied manifests from `cluster/apps/<app>/` | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`, `59_app_services.yml` |
 | **Storage Interface** | Stateful workloads | Longhorn default StorageClass (RF=2), local-path for ephemeral | `infra/playbooks/30_longhorn.yml` |
 | **Secrets Interface** | Workloads needing credentials | SOPS-encrypted vars → Kubernetes Secrets | `infra/inventory/group_vars/all.sops.yml`, `infra/playbooks/59_app_services.yml` |
 | **Observability Interface** | Metrics-producing workloads | ServiceMonitors in `monitoring` namespace with `release: kube-prometheus-stack` label | `infra/playbooks/50_apps_infra.yml` (reference implementation) |
@@ -30,10 +30,9 @@ This document defines all **integration interfaces** this infrastructure platfor
 | `longhorn-system` | Helm (k3s) | Longhorn components only | Any non-Longhorn workloads |
 | `monitoring` | Ansible/Helm | Prometheus, Grafana, Alertmanager, **ServiceMonitors for all namespaces**, coroot-node-agent (approved privileged + hostPID DaemonSet, NM-2) | App workloads, non-observability resources, other privileged workloads without approval |
 | `apps` | Mixed | Application workloads, shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM) | Cluster-admin ServiceAccounts, workloads without resource limits |
-| `homeassistant` | Ansible/Helm | Home Assistant only | Any non-HA workloads |
 | `flux-system` | Flux CD | Flux controllers only | Any application workloads |
 
-Pod Security Admission (#160): `platform`, `monitoring`, `apps` and `homeassistant` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet); new workloads in `apps` and `platform` must stay baseline-clean (DEPLOYMENT.md "Pod Security Admission").
+Pod Security Admission (#160): `platform`, `monitoring` and `apps` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet); new workloads in `apps` and `platform` must stay baseline-clean (DEPLOYMENT.md "Pod Security Admission").
 
 > **Do not create namespaces outside this list** without explicit approval (CLAUDE.md non-negotiable).
 
@@ -189,7 +188,6 @@ All services are discoverable via Kubernetes internal DNS.
 - `n8n` — for n8n SSO
 - `litellm` — for LiteLLM UI SSO
 - `grafana` — for Grafana SSO
-- `homeassistant` — for Home Assistant SSO
 - `device-service` — for device-service authentication
 - `furchert-ch` — for the furchert-ch `/dashboard` SSO; also `client_credentials` with scope `netmon:read` for server-side calls to data-service (auth-service migration V6)
 - `data-service` — `client_credentials` only, scope `login-events:read`, no redirect URIs; data-service pulls auth-service's login-event outbox (`GET /api/v1/login-events`, NM-4, `docs/060-network-monitoring.md` §7.6). Seeded only once `data-service-client-secret` exists (optional NM-4 keys below)
@@ -244,7 +242,7 @@ cluster/apps/<app>/
 
 ### Ansible-Managed Applications
 
-**Applications**: `n8n`, `litellm`, `homeassistant`, `open-webui` (Club Assistant)
+**Applications**: `n8n`, `litellm`, `open-webui` (Club Assistant)
 
 **Ownership Guardrails** (enforced via CLAUDE.md and CONTRIBUTING.md):
 - Do NOT add `n8n` or `litellm` to `cluster/apps/kustomization.yaml`
@@ -252,7 +250,6 @@ cluster/apps/<app>/
 - n8n and LiteLLM resources are applied via dedicated playbooks:
   - n8n: `infra/playbooks/52_n8n.yml` + `59_app_services.yml`
   - LiteLLM: `infra/playbooks/53_litellm.yml` + `59_app_services.yml`
-  - Home Assistant: `infra/playbooks/51_homeassistant.yml`
   - Open WebUI (Club Assistant): `infra/playbooks/54_club_assistant.yml` + `59_app_services.yml`
 - App secrets are provisioned via `infra/playbooks/59_app_services.yml` from SOPS variables
 

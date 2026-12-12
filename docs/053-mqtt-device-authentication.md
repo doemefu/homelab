@@ -92,7 +92,7 @@ upgrade.
 |---|---|---|---|
 | `backend` | device-service (sends client id `device-service`) | `backend` | `device_service_mqtt_password` (also written to `device-service-secrets/mqtt-password` by playbook 59) |
 | `exporter` | mosquitto-exporter | `exporter` | `mosquitto_exporter_mqtt_password` |
-| `homeassistant` | Home Assistant (optional, only if its MQTT integration is used) | `homeassistant` | `mosquitto_homeassistant_mqtt_password` |
+| `homeassistant` | Home Assistant (optional, external install outside the cluster; the in-cluster one was removed 2026-12-12) | `homeassistant` | `mosquitto_homeassistant_mqtt_password` |
 | `<device id>` (`terra1`, `terra2`) | one ESP32 each | the device id | `mosquitto_<id>_mqtt_password` (`-` in the id becomes `_`) |
 
 Device ids come from the playbook list `mosquitto_devices` and must match `[a-z0-9-]{3,32}`, the

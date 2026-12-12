@@ -42,7 +42,6 @@ Follow this loop for **every change** to this repository:
 | Monitoring (Prometheus/Grafana/Alertmanager) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml` | `41_monitoring.yml` |
 | Alertmanager Discord webhook | `infra/playbooks/41_monitoring.yml` (Helm values) | `41_monitoring.yml` |
 | Shared app infrastructure | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` | `50_apps_infra.yml` |
-| Home Assistant | `infra/playbooks/51_homeassistant.yml`, `cluster/values/home-assistant.yaml` | `51_homeassistant.yml` |
 | n8n runtime | `infra/playbooks/52_n8n.yml`, `cluster/apps/n8n/` | `52_n8n.yml` |
 | LiteLLM runtime | `infra/playbooks/53_litellm.yml`, `cluster/apps/litellm/` | `53_litellm.yml` |
 | Open WebUI / Club Assistant runtime | `infra/playbooks/54_club_assistant.yml`, `cluster/apps/open-webui/` | `54_club_assistant.yml` |
@@ -186,7 +185,7 @@ ansible-playbook infra/playbooks/00_bootstrap.yml \
 
 - **Helm values**: All overrides in `cluster/values/<chart-name>.yaml` — nothing inline in playbooks
 - **Pinned versions**: NO `latest` for images, charts, or k3s — always pin versions
-- **Namespaces**: Only these are permitted: `platform`, `longhorn-system`, `monitoring`, `apps`, `homeassistant`, `flux-system`
+- **Namespaces**: Only these are permitted: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system`
 - **ServiceMonitors**: Must live in `monitoring` namespace with label `release: kube-prometheus-stack` — never in `apps`
 - **Resource limits**: REQUIRED for all workloads in `apps` namespace
 
@@ -369,7 +368,7 @@ rationale.
 ### Standard App Ownership
 
 - **Flux-managed**: `auth-service`, `device-service`, `furchert-ch`, `data-service`
-- **Ansible-managed**: `n8n`, `litellm`, `homeassistant`, `open-webui` (Club Assistant), PostgreSQL, InfluxDB, Mosquitto
+- **Ansible-managed**: `n8n`, `litellm`, `open-webui` (Club Assistant), PostgreSQL, InfluxDB, Mosquitto
 - **Platform-managed**: cert-manager, cloudflared, Traefik, Longhorn, kube-prometheus-stack
 
 ---
