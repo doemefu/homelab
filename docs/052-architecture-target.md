@@ -30,7 +30,7 @@ Internet
 +--------+----------+
          |
 +--------+-------------------------------------------+
-| K3s Cluster (raspi5 + mba1/mba2) namespace: apps  |
+| K3s Cluster (raspi5 + mba1/mba2) namespace: apps   |
 |                                                    |
 |  +-------------+  +---------------+  +----------+  |
 |  | auth-service|  | device-service|  |  data-   |  |

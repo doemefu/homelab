@@ -597,7 +597,7 @@ kubectl describe pod -n apps <pod-name>
 **Look for** in Events:
 - `Insufficient cpu` or `Insufficient memory` → Resource requests exceed available capacity
 - `No nodes available that match all constraints` → NodeSelector or affinity mismatch
-- `0/4 nodes are available` → Check node conditions with `kubectl describe nodes`
+- `0/3 nodes are available` → Check node conditions with `kubectl describe nodes`
 
 **Check node capacity**:
 ```bash

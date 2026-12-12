@@ -547,7 +547,20 @@ With raspi4 gone, the Prometheus TSDB volume (20 Gi, `metrics` group) runs with
 `numberOfReplicas=1`. No node except mba1 has room for a second 20 Gi replica under Longhorn's
 25 % minimal-available rule. Losing the node that holds that replica loses the metrics history. This is
 acceptable (14-day cache, excluded from snapshots), but it is a deviation from the replication-2
-default and tracked as a follow-up.
+default, tracked in homelab#407.
+
+Mba1 maintenance while the volume has one replica:
+
+- Expect a metrics gap on every mba1 reboot (scheduled MacBook reboots and T2 resets included):
+  the volume faults and Prometheus restarts.
+- Before draining mba1, scale Prometheus down so the volume detaches. Otherwise the
+  `block-if-contains-last-replica` drain policy blocks the drain. Scale it back to 1 afterwards.
+
+  ```bash
+  kubectl -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'
+  # drain and maintain mba1, then:
+  kubectl -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":1}}'
+  ```
 
 #### Longhorn UI (Internal Only)
 
@@ -1648,7 +1661,7 @@ forward instead of erasing it; `0` means "never succeeded".
 2. `ssh raspi5 "sudo /usr/local/bin/homelab-backup.sh"` — one manual run, so the `.prom` file
    exists before anything scrapes it.
 3. `ansible-playbook infra/playbooks/41_monitoring.yml` — loads the rules and rolls the
-   node-exporter DaemonSet on all 4 nodes.
+   node-exporter DaemonSet on all 3 nodes.
 
 In that order `absent()` is never true and no alert fires during the rollout. Running step 3
 before step 2 leaves a gap that lasts until the next 03:00 cron — up to about 24 hours — during
@@ -1996,8 +2009,8 @@ becomes available:
    Expect a startup peak of about 500–700 MiB on mba2's t2 kernel, and watch for OOMKilled during
    the first 5 minutes.
 
-   **raspi4 joined on 2026-09-25**, after 12 h of mba2 observation. The gate now covers all four
-   nodes. The plan's further 24 h of mba2 observation was shortened to 12 h on the lead's
+   **raspi4 joined on 2026-09-25**, after 12 h of mba2 observation. The gate then covered all four
+   nodes (three since 2026-12-12). The plan's further 24 h of mba2 observation was shortened to 12 h on the lead's
    recommendation (mba2 flat at 332 MiB steady / 349 MiB peak, 0 restarts). The owner decision is
    Dominic's merge of PR #167 (2026-09-25). Evidence from the 2026-09-25 morning check:
 
