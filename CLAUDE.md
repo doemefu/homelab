@@ -6,7 +6,7 @@ In-progress worklogs are listed at session start by the `homelab-workflow` plugi
 
 ## Repo Overview
 
-Infrastructure-as-Code for the doemefu homelab k3s cluster (Raspberry Pis + MacBook Airs). Provisions all nodes via Ansible, installs and configures k3s, deploys platform services (Traefik, cert-manager, Longhorn, cloudflared, kube-prometheus-stack), and provides app-deployment scaffolding for the namespace `apps` — including the self-hosted apps that run there: n8n, LiteLLM, Open WebUI, and the club-assistant platform stack (`52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`) — plus Home Assistant, which runs in its own `homeassistant` namespace (`51_homeassistant.yml`).
+Infrastructure-as-Code for the doemefu homelab k3s cluster (Raspberry Pis + MacBook Airs). Provisions all nodes via Ansible, installs and configures k3s, deploys platform services (Traefik, cert-manager, Longhorn, cloudflared, kube-prometheus-stack), and provides app-deployment scaffolding for the namespace `apps` — including the self-hosted apps that run there: n8n, LiteLLM, Open WebUI, and the club-assistant platform stack (`52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`). Home Assistant was removed from the cluster on 2026-12-12 (a separate install outside the cluster replaces it).
 
 **This repo is:**
 - IaC for OS provisioning, hardening, k3s, storage, networking, monitoring, backups
@@ -47,11 +47,10 @@ Infrastructure-as-Code for the doemefu homelab k3s cluster (Raspberry Pis + MacB
 ## Cluster context (quick reference)
 
 - k3s v1.32.13+k3s1 (containerd 2.1.5): control plane `raspi5` (arm64, 192.168.1.61), workers `raspi4` (arm64), `mba1`/`mba2` (amd64). Ubuntu 24.04.
-- Namespaces: `apps`, `platform` (cert-manager, cloudflared), `monitoring` (kube-prometheus-stack), `longhorn-system` (Longhorn, replication 2; `daily-snapshot` 02:00 local-only; Prometheus TSDB PVC excluded into the `metrics` group, which trims nightly instead of snapshotting (#101, #106); no BackupTarget — app data is dumped manually to the operator's Mac, restic 03:00 on raspi5 covers k3s config/token + a SQLite datastore copy — #64), `flux-system` (Flux CD image automation), `homeassistant`.
+- Namespaces: `apps`, `platform` (cert-manager, cloudflared), `monitoring` (kube-prometheus-stack), `longhorn-system` (Longhorn, replication 2; `daily-snapshot` 02:00 local-only; Prometheus TSDB PVC excluded into the `metrics` group, which trims nightly instead of snapshotting (#101, #106); no BackupTarget — app data is dumped manually to the operator's Mac, restic 03:00 on raspi5 covers k3s config/token + a SQLite datastore copy — #64), `flux-system` (Flux CD image automation).
 - `apps` workloads: auth-service, device-service, furchert-ch, data-service, mcp-hub, open-webui, litellm, n8n, postgresql (pgvector), influxdb2, mosquitto — see hostnames/ports in `DEPLOYMENT.md`.
-- Home Assistant runs in k3s (namespace `homeassistant`, `51_homeassistant.yml`, pajikos Helm chart) — not in Docker.
 - Ingress: Traefik (bundled with k3s) + cert-manager (Let's Encrypt). External access only via Cloudflare Tunnel.
-- Playbooks (`infra/playbooks/`): `00_bootstrap 10_base 20_k3s 30_longhorn 40_platform 41_monitoring 50_apps_infra 51_homeassistant 52_n8n 53_litellm 54_club_assistant 59_app_services`.
+- Playbooks (`infra/playbooks/`): `00_bootstrap 10_base 20_k3s 30_longhorn 40_platform 41_monitoring 50_apps_infra 52_n8n 53_litellm 54_club_assistant 59_app_services`.
 - `cluster/apps/` manifests: Flux-managed `auth-service device-service furchert-ch data-service mcp-hub` (Kustomization `apps` + image automation); Ansible-applied `n8n` (`52_n8n.yml`), `litellm` (`53_litellm.yml`), `open-webui` (`54_club_assistant.yml`) — a merge alone does not deploy those three, run the playbook.
 - Secrets: SOPS + age, age key outside repo.
 

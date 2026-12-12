@@ -15,12 +15,11 @@ This document is a **hand-off guide for developers** who want to deploy their ap
 | `longhorn-system` | Longhorn storage system | Helm chart convention, no app workloads |
 | `monitoring` | Prometheus, Grafana, Alertmanager | ServiceMonitors for all namespaces live here |
 | `apps` | **Application workloads + shared app infrastructure** | Resource limits **required**; no cluster-admin ServiceAccounts |
-| `homeassistant` | Home Assistant | Dedicated namespace; hostNetwork; no public Cloudflare route by default |
 | `flux-system` | Flux CD controllers | **No application workloads** |
 
-> **Do not create namespaces outside this list** without explicit discussion.
+> **Do not create namespaces outside this list** without explicit discussion. The former `homeassistant` namespace was removed on 2026-12-12 together with the in-cluster Home Assistant.
 
-Pod Security Admission (#160): `platform`, `monitoring`, `apps` and `homeassistant` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet). Workloads in `apps` and `platform` must stay baseline-clean, e.g. no privileged containers, host namespaces, hostPath volumes or hostPorts (DEPLOYMENT.md "Pod Security Admission").
+Pod Security Admission (#160): `platform`, `monitoring` and `apps` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet). Workloads in `apps` and `platform` must stay baseline-clean, e.g. no privileged containers, host namespaces, hostPath volumes or hostPorts (DEPLOYMENT.md "Pod Security Admission").
 
 **Create the `apps` namespace once before your first deployment**:
 ```bash
