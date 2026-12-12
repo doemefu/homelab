@@ -75,7 +75,6 @@ ansible-playbook infra/playbooks/50_apps_infra.yml
 ansible-playbook infra/playbooks/59_app_services.yml
 
 # 8) App runtimes (depend on secrets and DB created by 59)
-ansible-playbook infra/playbooks/51_homeassistant.yml
 ansible-playbook infra/playbooks/52_n8n.yml
 ansible-playbook infra/playbooks/53_litellm.yml
 ansible-playbook infra/playbooks/54_club_assistant.yml
@@ -130,7 +129,6 @@ kubectl get ns
 | `longhorn-system` | longhorn-manager (2x), longhorn-ui (2x), csi-*, engine-image, instance-manager | Running |
 | `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)") | Running |
 | `apps` | postgresql-0, influxdb2-0, mosquitto-*, auth-service-*, device-service-*, furchert-ch-*, data-service-*, mcp-hub-*, n8n-*, litellm-*, open-webui-* | Running |
-| `homeassistant` | home-assistant-0 | Running |
 | `flux-system` | source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller | Running |
 
 ---
@@ -159,8 +157,8 @@ Admission `-version` labels (see "Pod Security Admission (#160)").
 
 Patch upgrades within one minor are done in place, without draining: `k3s.service` and
 `k3s-agent.service` use `KillMode=process`, so containers keep running while k3s restarts. Draining
-would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui,
-Home Assistant) between nodes for no benefit.
+would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui)
+between nodes for no benefit.
 
 1. Read the [k3s release notes](https://github.com/k3s-io/k3s/releases) of every release in between,
    especially the embedded component table (kine, containerd, Traefik chart, CoreDNS) — e.g. the
@@ -270,7 +268,6 @@ profile in `warn` and `audit` mode. Nothing is enforced yet.
 | `apps` | `50_apps_infra.yml` | warn + audit `baseline`, `v1.32` | none |
 | `platform` | `40_platform.yml` | warn + audit `baseline`, `v1.32` | none |
 | `monitoring` | `41_monitoring.yml` | warn + audit `baseline`, `v1.32` | `kube-prometheus-stack-prometheus-node-exporter` (hostNetwork, hostPID, hostPath, hostPort 9100); `coroot-node-agent` (privileged, hostPID, hostPath; approved, NM-2) |
-| `homeassistant` | `51_homeassistant.yml` | warn + audit `baseline`, `v1.32` | `home-assistant` (hostNetwork, hostPort 8123; needed for mDNS discovery) |
 
 - **Effect:** admission never rejects a pod. `warn` returns a warning when a workload is created or
   updated, so existing pods are not re-evaluated. `audit` adds a `pod-security.kubernetes.io/audit-violations`
@@ -281,15 +278,15 @@ profile in `warn` and `audit` mode. Nothing is enforced yet.
   lists the running pods that `enforce=baseline` would reject. Audit log over the current and the rotated
   (gzipped) files (about 7 days; the directory is root-only, `jq` runs locally):
   `ssh ansible@192.168.1.61 "sudo sh -c 'gzip -cdf /var/log/k3s-audit/audit*'" | jq -c 'select(.annotations["pod-security.kubernetes.io/audit-violations"]) | {ns: .objectRef.namespace, res: .objectRef.resource, verb, name: .objectRef.name, v: .annotations["pod-security.kubernetes.io/audit-violations"]}'`
-  Expected entries: Flux/Helm updates of the known violators (coroot-node-agent, node-exporter, home-assistant).
+  Expected entries: Flux/Helm updates of the known violators (coroot-node-agent, node-exporter).
 - **Next steps (#160):** `apps` and `platform` can get `enforce: baseline` after a clean audit
-  period. For `monitoring` and `homeassistant`, either set `enforce: privileged` explicitly or move the
+  period. For `monitoring`, either set `enforce: privileged` explicitly or move the
   violators out first. `restricted` comes later, per workload. Every new workload in `apps` and
   `platform` has to stay baseline-clean.
-- **Version pin:** the `-version` labels pin the policy to `v1.32` in the four namespace tasks. Raise them
+- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks. Raise them
   (and the `enforce-version` in the live check) with the next k3s minor upgrade.
 - **Rollback:** a revert does not remove labels, because the playbooks patch namespaces with a merge.
-  Run `kubectl label ns apps platform monitoring homeassistant pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
+  Run `kubectl label ns apps platform monitoring pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
 
 #### k3s datastore (kine/SQLite) maintenance
 
@@ -829,8 +826,6 @@ all volumes `healthy` (`kc -n longhorn-system get volumes.longhorn.io`).
 | grafana | `monitoring` / `deploy/kube-prometheus-stack-grafana` | `app.kubernetes.io/name=grafana` | `kube-prometheus-stack-grafana` | Helm via playbook 41 |
 | prometheus: scale the Prometheus object, not the StatefulSet (the operator reverts a direct scale): `kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'` instead of the scale lines, later `1` | `monitoring` / `sts/prometheus-kube-prometheus-stack-prometheus` (status only) | `prometheus=kube-prometheus-stack-prometheus` | `prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0` | operator, playbook 41 |
 | a Flux-managed app with a PVC (none today) | – | – | – | Flux (10 min): `flux suspend kustomization apps` first, `flux resume kustomization apps` after |
-
-Home Assistant has no Longhorn volume (no Longhorn PV for it in the PV list of 2026-11-09), so it has no engine.
 
 ```bash
 NS=apps; W=deploy/open-webui; SEL=app=open-webui; PVC=open-webui-data   # one row of the table
@@ -1900,8 +1895,7 @@ required; the spike on mba1 is what proves that.
 `:80` listener as `/metrics`, and v1.35.10 has no flag to turn it off. The NetworkPolicy admits
 only Prometheus from the pod network, but Kubernetes always admits traffic from the pod's own node.
 Host processes and hostNetwork pods on an agent node can therefore still fetch profiles and heap
-dumps, or burn CPU with `/debug/pprof/profile?seconds=N`. That includes Home Assistant, which has
-`hostNetwork: true` and no node pin. **The owner accepted this residual risk on 2026-09-24 (#118).**
+dumps, or burn CPU with `/debug/pprof/profile?seconds=N`. **The owner accepted this residual risk on 2026-09-24 (#118).**
 It is homelab-only, and the agent has no external exposure. Revisit it if either alternative
 becomes available:
 - a `/metrics`-only reverse-proxy sidecar with the agent bound to `127.0.0.1`, which adds a new pinned image and needs approval;
@@ -2039,7 +2033,7 @@ Two layers, both in playbook 50: phase 0 makes the broker reachable from inside 
   `hardening_ufw_lan_ports` alone would leave the existing rule in place.
 
 In-cluster clients keep working: device-service and mosquitto-exporter use `mosquitto.apps.svc.cluster.local:1883`,
-and Home Assistant (`hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`) resolves the same name.
+and Home Assistant (`hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`) resolves the same name (in-cluster HA removed 2026-12-12).
 
 #### Phase 0: pre-checks (owner, before the playbook runs)
 
@@ -2217,29 +2211,10 @@ always its username, so a device cannot take over another client's session.
 
 ### Home Assistant
 
-#### Deploy/Redeploy
-
-```bash
-ansible-playbook infra/playbooks/51_homeassistant.yml
-```
-
-#### Access
-
-Home Assistant uses `hostNetwork: true` and listens directly on node IP port 8123.
-
-```bash
-# Find node running HA
-kubectl get pod -n homeassistant -o wide
-
-# Port-forward from remote
-ssh -fN -L 8123:<node-ip>:8123 ansible@raspi5
-
-# Access: http://localhost:8123
-```
-
-#### Upgrade
-
-Bump `chart_version` in `cluster/values/home-assistant.yaml`, then re-run playbook.
+Removed from the cluster on 2026-12-12: the `home-assistant` Helm release and the `homeassistant`
+namespace are gone, and `51_homeassistant.yml` and `cluster/values/home-assistant.yaml` were deleted. A separate
+install outside the cluster replaces it. The optional `homeassistant` MQTT user in `50_apps_infra.yml` stays for
+that external install (inactive while `mosquitto_homeassistant_mqtt_password` is unset).
 
 ---
 
@@ -5409,7 +5384,6 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/99-hardening.conf"
 | `40_platform.yml` | cert-manager, Cloudflare Tunnel, Traefik (`--tags cloudflared`: no ingress PUT, restart task or Traefik values, #322) | 3-5 min | Yes |
 | `41_monitoring.yml` | kube-prometheus-stack (long Helm wait) | 10-15 min | Yes |
 | `50_apps_infra.yml` | PostgreSQL 17, InfluxDB 2, Mosquitto 2 | 5-8 min | Yes |
-| `51_homeassistant.yml` | Home Assistant | 3-5 min | Yes |
 | `52_n8n.yml` | n8n deployment | 2-3 min | Yes |
 | `53_litellm.yml` | LiteLLM deployment | 3-5 min | Yes |
 | `54_club_assistant.yml` | Open WebUI (Club Assistant) deployment + DB provisioning | 3–5 min | Yes |

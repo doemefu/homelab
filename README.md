@@ -37,7 +37,6 @@ directly to the backing Service per the rules in 40_platform.yml.
 | `longhorn-system` | Longhorn distributed storage | Helm (k3s) |
 | `monitoring` | Prometheus, Grafana, Alertmanager, ServiceMonitors | Ansible/Helm |
 | `apps` | Application workloads + shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM, Open WebUI) | Mixed |
-| `homeassistant` | Home Assistant | Ansible/Helm |
 | `flux-system` | Flux CD controllers | Flux (self-managed) |
 
 ---
@@ -89,7 +88,6 @@ directly to the backing Service per the rules in 40_platform.yml.
 - **Mosquitto**: v2.1.2-alpine MQTT broker (with mosquitto-exporter v0.6.3)
 
 ### Application Runtimes
-- **Home Assistant**: Deployed in `homeassistant` namespace with hostNetwork
 - **n8n**: v2.37.10 (workflow automation, Ansible-managed; image changes need `-e n8n_image_change_ack`, see DEPLOYMENT.md)
 - **LiteLLM**: v1.100.0 (AI gateway, OpenAI-compatible, non-root image, Ansible-managed)
 - **Open WebUI (Club Assistant)**: v0.11.4 (chat UI, Ansible-managed via `54_club_assistant.yml`, public at `club.furchert.ch`)
@@ -105,7 +103,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 | **Storage** | Longhorn as default StorageClass (RF=2), local-path as non-default fallback | `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml` |
 | **Observability** | kube-prometheus-stack, ServiceMonitors, Alertmanager→Discord, coroot-node-agent egress metrics (NM-2, spike-gated) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml`, `cluster/monitoring/coroot-node-agent/` |
 | **Shared Infrastructure** | PostgreSQL 17, InfluxDB 2, Mosquitto 2 (+ exporters) | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` |
-| **App Runtimes** | Home Assistant, n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/51_homeassistant.yml`, `52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
+| **App Runtimes** | n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
 | **App Secrets/Bootstrap** | Auth/device/n8n/litellm secrets + DB bootstrap | `infra/playbooks/59_app_services.yml` |
 | **GitOps** | Flux CD sync + image automation for auth-service/device-service/furchert-ch/data-service/mcp-hub | `cluster/flux-system/apps-sync.yaml`, `cluster/apps/{auth-service,device-service,furchert-ch,data-service,mcp-hub}` |
 | **Backup** | Restic node backups (daily 03:00) + Longhorn recurring volume snapshots (daily 02:00, retain 7, `groups: [default]`, Prometheus TSDB excluded into the `metrics` group, trimmed nightly instead — #101, #106) + manual app-data dumps and restic repository copies to the operator's Mac (#64, #91) | `infra/roles/storage/`, `infra/playbooks/10_base.yml`, `infra/playbooks/30_longhorn.yml`, `scripts/backup-app-data.sh`, `scripts/copy-restic-repo.sh` |
@@ -180,11 +178,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | data-service | `data-service.apps.svc.cluster.local` | 8082 | Deployed, Flux-managed (no tunnel route) |
 | mcp-hub | `mcp-hub.apps.svc.cluster.local` | 8083 | Deployed, Flux-managed; public as `mcp.furchert.ch` |
 
-### Home Assistant
-
-| Service | Node Access | Notes |
-|---------|-------------|-------|
-| Home Assistant | `http://<node-ip>:8123` | hostNetwork, direct node port access |
+> Home Assistant was removed from the cluster on 2026-12-12 (a separate install outside the cluster replaces it).
 
 ---
 
@@ -225,7 +219,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | **Secrets** | SOPS + age encryption; no plaintext in git; age key stored outside repo |
 | **Container Images** | No `:latest` tags anywhere; the 8 platform images (open-webui, litellm, n8n, cloudflared, pgvector, postgres-exporter, mosquitto, mosquitto-exporter) are pinned by tag **and** SHA-256 digest (`repo:tag@sha256:...`, #57) — see CONTRIBUTING.md § "Digest-Pinned Platform Images" |
 | **External Exposure** | Exclusively via Cloudflare Tunnel (no public IPs, no port forwarding) |
-| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `homeassistant`, `flux-system` |
+| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system` |
 | **Storage** | Longhorn default (RF=2), local-path non-default fallback |
 | **Access Control** | No cluster-admin ServiceAccounts in `apps` namespace |
 
@@ -253,7 +247,6 @@ infra/
     40_platform.yml           # cert-manager, Cloudflare Tunnel, Traefik
     41_monitoring.yml         # kube-prometheus-stack (Helm)
     50_apps_infra.yml         # Shared app infrastructure (PostgreSQL, InfluxDB, Mosquitto)
-    51_homeassistant.yml      # Home Assistant deployment
     52_n8n.yml                 # n8n deployment (Ansible-managed)
     53_litellm.yml            # LiteLLM deployment (Ansible-managed)
     54_club_assistant.yml     # Open WebUI / Club Assistant deployment (Ansible-managed)
@@ -309,7 +302,6 @@ cluster/
     cert-manager.yaml          # cert-manager config
     postgresql.yaml            # PostgreSQL 17 config
     influxdb2.yaml              # InfluxDB 2 config
-    home-assistant.yaml         # Home Assistant config
 
 examples/                    # Reference manifests for app deployments
   simple-deployment.yml      # Basic deployment + service template
