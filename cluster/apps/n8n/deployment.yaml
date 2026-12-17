@@ -29,7 +29,7 @@ spec:
           # n8n_image_change_ack (PVC backup first, club re-tests) — see DEPLOYMENT.md "n8n → Upgrade".
           # SQLite migrations are forward-only (2.46 adds two irreversible ones): never point an older
           # image at a PVC a newer image has migrated.
-          image: n8nio/n8n:3.5.4@sha256:711ef4abc9c40831af146ee4ee462761af299e24b204d05544f1f95acb325da2
+          image: n8nio/n8n:3.6.3@sha256:247e0f7c001c5e7bf3ec5bec22ee0cd265250342fb37ca5f8529bd700cb19444
           ports:
             - containerPort: 5678
           env:
