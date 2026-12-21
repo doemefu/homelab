@@ -211,6 +211,10 @@ kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2
    engines after an iscsid restart (#362)" again. The k3s restart itself does not invalidate Longhorn
    engines; an `iscsid` restart does (needrestart after an apt upgrade, an `open-iscsi` package upgrade).
 
+The lost-pod-network bug of the MacBook nodes (#412) is fixed upstream only in v1.35.11, v1.36.7 and
+v1.37.3 or later. An upgrade to v1.33 or v1.34 does not fix it: keep the self-heal ("Pod network lost
+on a MacBook node (#412)").
+
 **Rollback** (per node, the unit flags work with the previous patch release too):
 
 ```bash
@@ -5135,6 +5139,19 @@ wins logind's lexical merge and Ubuntu's file is left untouched.
 **Rollout order matters**: `10_base.yml` (logind delay) before `20_k3s.yml` (kubelet), and one node
 at a time — mba2 first, mba1 at least 60 minutes later.
 
+**Before the first rollout: check the PostgreSQL volume.** The reboot script looks only at the uptime,
+not at the storage. A node that is already up for more than 3.5 days reboots at its next slot after the
+rollout, even if it holds the only replica of a volume. On the first install the timer waits for that
+slot; if `/var/lib/systemd/timers/stamp-homelab-scheduled-reboot.timer` is left over from an earlier
+install, a missed slot is caught up **immediately** (`Persistent=true`). Order:
+
+1. Bring the PostgreSQL volume back to two replicas (#419: prune unused images on mba2, Longhorn then
+   rebuilds by itself) and wait for `healthy`:
+   `kubectl -n longhorn-system get volumes.longhorn.io -o wide`
+2. mba2. If step 1 takes too long and the 5-day mark of mba2 is near, mba2 can go first, as long as it
+   does not hold the only healthy replica of any volume.
+3. mba1, only when every two-replica volume is `healthy` again after the reboot of mba2.
+
 ```bash
 # mba2 first. --diff is safe here.
 ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags mac_tweaks --check --diff
@@ -5256,6 +5273,79 @@ Leaving it enabled also made `10_base.yml` fail on the Macs, because the service
 `state: started` and the `modprobe` task is unguarded (a `--check` run passes, a real run does
 not). The role's cleanup branch removes `/etc/watchdog.conf` and
 `/etc/modules-load.d/watchdog.conf` on the next run.
+
+### Pod network lost on a MacBook node (#412)
+
+**Symptom:** pods on mba1 or mba2 cannot reach pods on other nodes (timeouts, DNS errors), but the node
+stays `Ready` and SSH works. On the node, `ip -br a show flannel.1` reports no such device, or
+`ip route show dev flannel.1` is empty.
+
+**Cause:** the USB Ethernet adapter dropped off the bus for a moment. The kernel then removes flannel's
+VXLAN device, and flannel inside k3s v1.32.13 does not create it again. The k3s versions with the fix
+are in the upgrade procedure above and in the comments of
+[#412](https://github.com/doemefu/homelab/issues/412).
+
+**Manual fix** (running containers keep running):
+
+```bash
+ssh ansible@<mba-ip> "sudo systemctl restart k3s-agent"
+ssh ansible@<mba-ip> "ip -br a show flannel.1; ip route show dev flannel.1"   # device UP, one route per other node
+```
+
+**Self-heal** (`mac_tweaks` role, `files/homelab-overlay-check.py`): `homelab-overlay-check.timer` runs
+every minute. If the device or its routes are missing for 3 minutes, it restarts `k3s-agent`, at most
+once in 30 minutes and three times in 24 hours. It does nothing while the agent is stopped (maintenance)
+or has just started, while the node shuts down, while the node has no LAN address or default route, and
+while the API server is unreachable. It never reboots the node. A reboot resets its counters.
+
+```bash
+ssh ansible@<mba-ip> "sudo journalctl -u homelab-overlay-check -n 20 --no-pager"   # what it did, or why it did not
+ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+```
+
+| Alert (all `warning`) | Meaning | Action |
+|---|---|---|
+| `NodeOverlayDown` | No pod network for 10 minutes, so the self-heal did not help | Log above, then the manual fix. `no restart: max_per_day`: the adapter keeps failing, replace it |
+| `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
+| `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
+
+**Known gap:** these alerts can stay silent. Alertmanager may run on the affected node, and Prometheus
+loses its volume when mba1 is affected, because its only replica is there (#407). Only an off-cluster
+heartbeat covers that (#299).
+
+**Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
+`k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
+
+```bash
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check --check --diff
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check    # second run: changed=0
+ssh ansible@<mba-ip> "systemctl list-timers homelab-overlay-check.timer; cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+# expect homelab_overlay_up 1; then the same for mba1, then the alerts:
+ansible-playbook infra/playbooks/41_monitoring.yml
+```
+
+`--tags mac_tweaks` applies the whole role: the self-heal and also the scheduled reboot and the logind
+delay, and it restarts `systemd-logind` when those files change. Where they are missing (#367),
+`--check --diff` shows them as extra changes. Read "Before the first rollout" in "MacBook nodes:
+controlled reboots (#102)" first. To apply them without the self-heal, use
+`--tags mac_tweaks --skip-tags overlay_check`.
+
+**Drill** (mba2, not between 02:00 and 05:30; pods on mba2 lose the pod network for up to 5 minutes):
+
+```bash
+ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"
+# after 3 to 5 minutes: one restart in the log, homelab_overlay_up back to 1, NodeOverlayHealed in Discord
+```
+
+**Switch off** (JSON form: `key=false` would be the string `"false"`):
+
+```bash
+# metrics and alerts only, no restarts
+ansible-playbook infra/playbooks/10_base.yml -l mac --tags overlay_check -e '{"mac_tweaks_overlay_heal_enabled": false}'
+# remove everything (timer, units, script, metrics file)
+ansible-playbook infra/playbooks/10_base.yml -l mac --tags overlay_check -e '{"mac_tweaks_overlay_check_enabled": false}'
+```
 
 ---
 
@@ -5404,7 +5494,7 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/99-hardening.conf"
 | Playbook | Purpose | Runtime | Idempotent |
 |----------|---------|---------|------------|
 | `00_bootstrap.yml` | Initial node setup (Python, ansible user, SSH key) | 2-5 min | Yes (after first run) |
-| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) | 3-5 min | Yes |
+| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) and pod network self-heal (`--tags overlay_check`, #412) | 3-5 min | Yes |
 | `10_base.yml` | Base packages, hardening, UFW, fail2ban, watchdog, netmon node metrics (`--tags netmon_node`); UFW, fail2ban and sshd alone: `--tags hardening` | 3-5 min | Yes |
 | `20_k3s.yml` | k3s installation and configuration | 5-10 min | Yes |
 | `30_longhorn.yml` | Longhorn storage system, default StorageClass, and daily recurring snapshot job | 3-5 min | Yes |
