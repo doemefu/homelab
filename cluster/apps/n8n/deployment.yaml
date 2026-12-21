@@ -61,19 +61,6 @@ spec:
               value: "https://n8n.furchert.ch/"
             - name: N8N_PROXY_HOPS
               value: "1"
-            - name: N8N_SSO_MANAGED_BY_ENV
-              value: "true"
-            - name: N8N_SSO_OIDC_LOGIN_ENABLED
-              value: "true"
-            - name: N8N_SSO_OIDC_CLIENT_ID
-              value: "n8n"
-            - name: N8N_SSO_OIDC_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: homelab-auth-secrets
-                  key: n8n-client-secret
-            - name: N8N_SSO_OIDC_DISCOVERY_ENDPOINT
-              value: "https://auth.furchert.ch/.well-known/openid-configuration"
             # Telemetry off (default true).
             - name: N8N_DIAGNOSTICS_ENABLED
               value: "false"

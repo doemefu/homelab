@@ -2284,12 +2284,11 @@ n8n's TypeORM migrations against its SQLite database are forward-only in practic
 runbook below before upgrading, and never point an older image at a database a newer image has
 already migrated.
 
-> **Note:** OIDC single sign-on is an enterprise feature that the n8n community edition does not
-> unlock (owner confirmed 2026-10-22): `/rest/settings` reports `enterprise.oidc: false` although
-> the env-managed OIDC settings (`N8N_SSO_MANAGED_BY_ENV`, `N8N_SSO_OIDC_*`) are applied and the log
-> prints "OIDC login is enabled — applying OIDC SSO env vars" — that log line is not evidence of a
-> working SSO login. The owner signs in with a local n8n account; hardening of that login is tracked
-> in #121 and #280. Post-upgrade smoke tests use the local account, not OIDC.
+> **Note:** n8n has no single sign-on: OIDC is an enterprise feature that the community edition does not
+> unlock (owner confirmed 2026-10-22, `/rest/settings` reports `enterprise.oidc: false`). The OIDC
+> variables were therefore removed from the Deployment (#383). The owner signs in with a local n8n
+> account; hardening of that login is tracked in #121 and #280. Post-upgrade smoke tests use the local
+> account.
 
 #### Pinned defaults (#342)
 

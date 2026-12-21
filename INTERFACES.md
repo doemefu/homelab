@@ -112,7 +112,7 @@ All services are discoverable via Kubernetes internal DNS.
 | Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | Broker user + password, per-user topic ACL (homelab#122 phase 1; spec `docs/053-mqtt-device-authentication.md`) | ClusterIP only, in-cluster clients only (homelab#122 phase 0); no LAN exposure |
 | mosquitto-metrics | `mosquitto-metrics.apps.svc.cluster.local` | - | 9234 | - | Prometheus exporter for Mosquitto |
 | LiteLLM | `litellm.apps.svc.cluster.local` | 4000 | - | Bearer `LITELLM_MASTER_KEY` | OpenAI-compatible AI gateway |
-| n8n | `n8n.apps.svc.cluster.local` | 80 | - | OIDC via auth-service | Workflow automation platform (container: 5678) |
+| n8n | `n8n.apps.svc.cluster.local` | 80 | - | Local n8n account (no SSO in the community edition, #383) | Workflow automation platform (container: 5678) |
 
 ### Flux-Managed Services (`apps` namespace)
 
@@ -185,7 +185,7 @@ All services are discoverable via Kubernetes internal DNS.
 **Internal only** (#306): the tunnel answers `404` for the admin API `/api/v1/*`, the Swagger UI and the OpenAPI documents on `auth.furchert.ch`. Callers use the internal URL (furchert-ch `/dashboard/auth`, data-service login-event pull) or a `kubectl port-forward` (DEPLOYMENT.md "Internal-only paths on public hosts").
 
 **Registered OIDC Clients** (from `59_app_services.yml`):
-- `n8n` — for n8n SSO
+- `n8n` — not used: n8n has no SSO (#383)
 - `litellm` — for LiteLLM UI SSO
 - `grafana` — for Grafana SSO
 - `device-service` — for device-service authentication
