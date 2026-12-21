@@ -700,12 +700,12 @@ scripts/validate-manifests.sh
 pip install "pyyaml==6.0.3"
 PROMTOOL=/path/to/promtool scripts/promtool-test-rules.sh
 
-# Cluster policies — CI evaluates each per-app overlay with --all-namespaces
+# Cluster policies — CI evaluates each rendered directory with --all-namespaces
 brew install conftest
 conftest verify --policy policy/kubernetes/
 for d in cluster/apps/auth-service cluster/apps/device-service cluster/apps/data-service \
          cluster/apps/mcp-hub cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
-         cluster/apps; do
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/apps cluster; do
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
 ```
