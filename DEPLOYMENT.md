@@ -5299,7 +5299,9 @@ ssh ansible@<mba-ip> "ip -br a show flannel.1; ip route show dev flannel.1"   # 
 every minute. If the device or its routes are missing for 3 minutes, it restarts `k3s-agent`, at most
 once in 30 minutes and three times in 24 hours. It does nothing while the agent is stopped (maintenance)
 or has just started, while the node shuts down, while the node has no LAN address or default route, and
-while the API server is unreachable. It never reboots the node. A reboot resets its counters.
+while the API server is unreachable. The 3 minutes count only while the agent runs, the LAN is up and the
+API server answers, so a slow control plane after a power cut does not cause restarts. It never reboots
+the node. A reboot resets its counters.
 
 ```bash
 ssh ansible@<mba-ip> "sudo journalctl -u homelab-overlay-check -n 20 --no-pager"   # what it did, or why it did not

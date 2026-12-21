@@ -173,7 +173,13 @@ def agent_status(run: Runner) -> Tuple[bool, float]:
 def blocking_reason(
     config: Config, state: Dict[str, Any], now: float, underlay: bool, run: Runner, probe: Probe
 ) -> Optional[str]:
-    """Return why the agent must not be restarted now, or None. Clears down_since for a stopped agent."""
+    """Return why the agent must not be restarted now, or None.
+
+    While the agent is stopped, the LAN is down or the API server does not answer, the overlay cannot come
+    up, so that time does not count: down_since is cleared, and the agent gets the full down_seconds
+    afterwards. These checks come first, so that no other reason hides them (after a power cut the
+    control plane can need longer than the MacBooks).
+    """
     if not config.heal:
         return "heal_disabled"
     active, active_since = agent_status(run)
@@ -182,14 +188,16 @@ def blocking_reason(
         return "agent_inactive"
     if run(["systemctl", "is-system-running"], COMMAND_TIMEOUT).strip() == "stopping":
         return "stopping"
+    if not underlay:
+        state["down_since"] = None
+        return "underlay_down"
+    if not probe(config.api_host, config.api_port, PROBE_TIMEOUT):
+        state["down_since"] = None
+        return "api_unreachable"
     if now - active_since < config.agent_min_active_seconds:
         return "agent_young"
     if now - state["down_since"] < config.down_seconds:
         return "down_short"
-    if not underlay:
-        return "underlay_down"
-    if not probe(config.api_host, config.api_port, PROBE_TIMEOUT):
-        return "api_unreachable"
     restarts = state["restarts"]
     if restarts and now - restarts[-1] < config.restart_min_interval_seconds:
         return "min_interval"
@@ -229,8 +237,8 @@ def check(config: Config, run: Runner, probe: Probe, uptime: Callable[[], float]
     code = 0
     try:
         if up:
-            if state["down_since"] is not None:
-                log(6, "overlay up again after {:.0f}s".format(now - state["down_since"]))
+            if state["down_since"] is not None or state["last_reason"] is not None:
+                log(6, "overlay up again")
             state["down_since"] = state["last_reason"] = None
             save_state(config.state, state)
         else:

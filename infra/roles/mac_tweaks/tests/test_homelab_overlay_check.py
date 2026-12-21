@@ -236,16 +236,63 @@ class OverlayCheckTest(unittest.TestCase):
             with self.subTest(attribute=attribute):
                 setattr(self.node, attribute, False)
                 os.remove(self.node.state)
+                self.node.probes.clear()
                 self.node.check(10000)
                 self.assert_blocked("underlay_down")
+                self.assertEqual(self.node.probes, [])
                 setattr(self.node, attribute, True)
-        self.assertEqual(self.node.probes, [])
 
     def test_11_api_unreachable(self):
         self.go_down()
         self.node.api = False
         self.assert_blocked("api_unreachable")
-        self.assertEqual(self.node.probes, [("192.168.1.61", 6443)])
+        self.assertEqual(set(self.node.probes), {("192.168.1.61", 6443)})
+
+    def boot_with_slow_control_plane(self, api_at):
+        """All nodes boot at once; the check runs every minute, the API answers from api_at on."""
+        self.node.device = False
+        self.node.agent_since = 20
+        self.node.api = False
+        for at in range(120, api_at, 60):
+            self.node.check(at)
+        self.assertEqual(self.node.restarts, [])
+        self.node.api = True
+
+    def test_11b_full_grace_period_after_the_api_is_back(self):
+        # 900 = control plane needs 15 minutes; the others come back while the agent is young or
+        # shortly before 3 minutes have passed since an earlier check.
+        for api_at in (180, 300, 420, 900, 960):
+            with self.subTest(api_at=api_at):
+                self.node.restarts.clear()
+                if os.path.exists(self.node.state):
+                    os.remove(self.node.state)
+                self.boot_with_slow_control_plane(api_at)
+                first_allowed = max(api_at + 180, 20 + 300)
+                for at in range(api_at, first_allowed, 60):
+                    self.node.check(at)
+                self.assertEqual(self.node.restarts, [])
+                self.node.check(first_allowed)
+                self.assertEqual(self.node.restarts, [first_allowed])
+
+    def test_11c_no_restart_when_the_overlay_follows_the_api(self):
+        self.boot_with_slow_control_plane(900)
+        self.node.check(900)
+        self.node.device = True
+        self.node.check(960)
+        self.assertIn("overlay up again", self.node.log)
+        self.assertEqual(self.node.restarts, [])
+        self.assertEqual(self.node.metric("up"), 1)
+
+    def test_11d_full_grace_period_after_the_lan_is_back(self):
+        self.go_down(10000)
+        self.node.nic_up = False
+        self.node.check(10120)
+        self.node.nic_up = True
+        self.node.check(10180)
+        self.node.check(10359)
+        self.assertEqual(self.node.restarts, [])
+        self.node.check(10360)
+        self.assertEqual(self.node.restarts, [10360])
 
     def test_12_minimum_interval(self):
         self.go_down(10000)
