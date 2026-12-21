@@ -5298,6 +5298,34 @@ ssh ansible@<node> "sudo systemctl status k3s"
 ssh ansible@<node> "sudo systemctl status k3s-agent"
 ```
 
+#### Node is dead: pods stuck in Terminating (#408)
+
+When a node dies without a drain, Kubernetes evicts its pods after about 5 minutes, but cannot confirm
+that they are gone. Longhorn is set to resolve this for pods with a Longhorn volume
+(`nodeDownPodDeletionPolicy` in `cluster/values/longhorn.yaml`): it deletes the volume attachment, then
+force-deletes the pod, and the workload starts on another node. Pods without a Longhorn volume are not
+covered.
+
+```bash
+kubectl -n longhorn-system get settings.longhorn.io node-down-pod-deletion-policy   # delete-both-statefulset-and-deployment-pod
+kubectl get pods -A -o wide | grep Terminating
+kubectl -n longhorn-system logs -l app=longhorn-manager --prefix --tail=-1 --since=30m | grep 'on downed node'
+```
+
+- **Does not help** when the only healthy replica of a volume is on the dead node (Prometheus on mba1,
+  #407), or when the node stays `Ready` without a pod network (#412).
+- **Risk:** Longhorn only sees that the node does not answer. If the node still runs but is cut off from
+  the network, a workload can run twice for a short time.
+
+**Manual fallback,** if pods stay in `Terminating` for more than 15 minutes. Only when the node is really
+powered off (check it on site): the taint tells Kubernetes that nothing runs there any more.
+
+```bash
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+# once the node is back and Ready, remove it, otherwise nothing is scheduled there:
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute-
+```
+
 #### Longhorn volumes degraded
 
 ```bash
