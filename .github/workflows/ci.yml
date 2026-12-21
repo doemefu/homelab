@@ -255,9 +255,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Kubernetes schema validation (scripts/validate-manifests.sh). Iterates the
-  # per-app overlays plus the plain monitoring manifests
-  # (cluster/monitoring/coroot-node-agent) — does NOT include
-  # cluster/flux-system/ (generated gotk bundle, huge and noisy). Blocking for
+  # per-app overlays, the plain monitoring manifests
+  # (cluster/monitoring/coroot-node-agent) and the root `cluster/`
+  # kustomization, which renders the generated Flux bundle (#282): a Flux or
+  # k3s upgrade shows removed APIs here before it reaches the cluster. Blocking for
   # the live Kubernetes version (k3s_version in infra/roles/k3s/defaults/main.yml);
   # report-only (warnings + job summary) for the next two minor versions (#263).
   # ---------------------------------------------------------------------------
@@ -394,8 +395,10 @@ jobs:
                    cluster/apps/litellm \
                    cluster/apps/n8n \
                    cluster/apps/open-webui \
+                   cluster/apps/club-mcp \
                    cluster/monitoring/coroot-node-agent \
-                   cluster/apps; do
+                   cluster/apps \
+                   cluster; do
             echo "::group::conftest $d"
             if ! kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -; then
               status=1
