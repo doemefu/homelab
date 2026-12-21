@@ -31,6 +31,7 @@ This document defines all **integration interfaces** this infrastructure platfor
 | `monitoring` | Ansible/Helm | Prometheus, Grafana, Alertmanager, **ServiceMonitors for all namespaces**, coroot-node-agent (approved privileged + hostPID DaemonSet, NM-2) | App workloads, non-observability resources, other privileged workloads without approval |
 | `apps` | Mixed | Application workloads, shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM) | Cluster-admin ServiceAccounts, workloads without resource limits |
 | `flux-system` | Flux CD | Flux controllers only | Any application workloads |
+| `ci-finance`, `ci-finance-system` (ADR 0006 proposed, not deployed) | Ansible (`56_ci_runner.yml`) | GitHub Actions runner pods; their controller and listener. Pod Security `restricted` is enforced | Everything else; volumes; access to cluster services, nodes and the LAN |
 
 Pod Security Admission (#160): `platform`, `monitoring` and `apps` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet); new workloads in `apps` and `platform` must stay baseline-clean (DEPLOYMENT.md "Pod Security Admission").
 
@@ -351,6 +352,9 @@ From `41_monitoring.yml` (observability):
 From `40_platform.yml` (platform):
 - `cloudflare_api_token`, `cloudflared_tunnel_token`
 - `cloudflare_account_id`, `cloudflare_tunnel_id`, `cloudflare_tunnel_api_token`
+
+From `56_ci_runner.yml` (optional CI runner, ADR 0006 proposed; needed only before that playbook runs), one GitHub App per repository:
+- `ci_runner_finance_app_id`, `ci_runner_finance_app_installation_id` (quoted strings), `ci_runner_finance_app_private_key` (PEM) — written to the Secret `github-app` in namespace `ci-finance`
 
 ---
 

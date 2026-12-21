@@ -1,0 +1,7 @@
+# Controller and listener namespace of one repository. Used through cluster/ci-runner/<repository>/system, which sets
+# the namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - networkpolicy.yaml

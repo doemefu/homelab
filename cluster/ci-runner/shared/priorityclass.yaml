@@ -1,0 +1,11 @@
+# CI runs give way to everything else: a pod without a PriorityClass has priority 0 and may preempt a runner, and under
+# disk pressure the kubelet prefers lower priorities when it evicts. There is no memory eviction on these nodes; the
+# memory limit of the runner covers that. preemptionPolicy Never: a runner that does not fit stays Pending.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ci-runner
+value: -1000
+globalDefault: false
+preemptionPolicy: Never
+description: Self-hosted CI runner pods (docs/adr/0006-self-hosted-ci-runner.md). Lowest priority, never preempts.

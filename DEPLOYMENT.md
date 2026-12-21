@@ -3892,6 +3892,97 @@ kubectl -n apps delete pod -l app=club-mcp
 
 Decommission: `scale --replicas=0`, delete the club-mcp route from `cf_ingress_body` and re-run 40, remove the CNAME, delete the `claude-club-mcp` client authorizations, then remove the manifests. **Remove the `claude-club-mcp` client before any auth-service rollback** to a release that does not know it, exactly as for the hub.
 
+### CI runner (optional, ADR 0006 proposed, not deployed)
+
+Self-hosted GitHub Actions runners for **private** repositories with Actions Runner Controller (ARC). Decision, limits and reasons: `docs/adr/0006-self-hosted-ci-runner.md`. Tracking: homelab#420. Flux does not manage it; only `infra/playbooks/56_ci_runner.yml` deploys it. Every step below changes GitHub or the cluster and is the owner's.
+
+| Item | Value |
+|------|-------|
+| Per repository | namespaces `ci-<name>-system` (controller, listener) and `ci-<name>` (runner pods), from `cluster/ci-runner/<repository>/` |
+| Shared | PriorityClass `ci-runner`, four CRDs `*.actions.github.com` |
+| Charts and images | ARC charts 0.15.1 (`ci_runner_chart_version`), images pinned by digest in `cluster/values/gha-runner-scale-set*.yaml` |
+| Runner pod | mba2 only, one per repository, limits 3 CPU / 3 GiB / 5 GiB disk, plus about 2 GB for the image |
+
+#### First rollout
+
+1. **Gates.** homelab#419 solved and homelab#412 live. Then check the space on mba2: `kubectl -n longhorn-system get nodes.longhorn.io mba2 -o jsonpath='{.status.diskStatus.*.storageAvailable}'` must print at least `45000000000`, and `kubectl -n longhorn-system get volumes.longhorn.io` must show every two-replica volume as `healthy`.
+2. **GitHub App.** GitHub → Settings → Developer settings → GitHub Apps → New GitHub App. Webhook: not active. Repository permissions: `Administration` read and write, `Metadata` read-only, nothing else. "Only on this account". Generate a private key, then install the App on **only** `homelab-finance`. Note the App ID and the installation ID (last part of the installation page's URL).
+3. **SOPS** (owner only), three variables: `ci_runner_finance_app_id`, `ci_runner_finance_app_installation_id` (both as quoted strings), `ci_runner_finance_app_private_key` (the whole PEM file as a block). Then delete the downloaded key file.
+4. **Playbook:** `ansible-playbook infra/playbooks/56_ci_runner.yml`. The first run cannot use `--check`, because the namespaces do not exist yet. It stops before it changes anything if a variable is missing or the repository is public. A second run must report `changed=0`.
+5. **Check:** `kubectl -n ci-finance-system get pods` shows the controller and one listener `Running`. The repository's Settings → Actions → Runners page shows the scale set `homelab-cluster`.
+6. **Test:** the isolation test below, then one normal run on the cluster (next section).
+
+#### Switching between the cluster and GitHub-hosted runners
+
+The workflow must contain `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-26.04' }}`. Without the variable, runs use GitHub-hosted runners.
+
+```bash
+gh variable set CI_RUNNER -R doemefu/homelab-finance --body homelab-cluster   # new runs use the cluster
+gh variable delete CI_RUNNER -R doemefu/homelab-finance                       # new runs use GitHub again
+```
+
+**When mba2 or the cluster is down:** delete the variable, cancel the queued runs (`gh run list -R doemefu/homelab-finance --status queued`, `gh run cancel <id>`), and start them again (`gh run rerun <id>`; if the run is still sent to the cluster, push a commit instead). A run that was in progress when the node died fails and has to be started again too. Nothing switches automatically, and a queued job fails only after 24 hours.
+
+#### Isolation test
+
+After the first rollout and after every k3s upgrade. Add this as a manual workflow (`workflow_dispatch`) in the registered repository, or run the lines as a temporary step:
+
+```yaml
+jobs:
+  isolation:
+    runs-on: homelab-cluster
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          fail=0
+          open() { timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+          for t in 10.43.0.1/443 192.168.1.61/6443 192.168.1.61/22 192.168.1.16/10250 192.168.1.1/443 \
+                   postgresql.apps.svc.cluster.local/5432 auth-service.apps.svc.cluster.local/8080; do
+            if open "${t%/*}" "${t#*/}"; then echo "REACHABLE $t"; fail=1; else echo "blocked   $t"; fi
+          done
+          for t in api.github.com/443 repo.maven.apache.org/443; do
+            if open "${t%/*}" "${t#*/}"; then echo "ok        $t"; else echo "MISSING   $t"; fail=1; fi
+          done
+          if [ -e /var/run/secrets/kubernetes.io/serviceaccount/token ]; then echo "TOKEN mounted"; fail=1; fi
+          if sudo -n true 2>/dev/null; then echo "SUDO works"; fail=1; fi
+          exit $fail
+```
+
+Every internal target must be `blocked`. A single `REACHABLE` line means: delete the variable `CI_RUNNER` and remove the runner.
+
+#### Updates
+
+- **Runner image, at least every two months.** GitHub sends no jobs to a runner that is more than 63 days behind a newer [release](https://github.com/actions/runner/releases). Change tag and index digest in `cluster/values/gha-runner-scale-set.yaml` by PR, then run playbook 56. Neither Dependabot nor the Helm chart check watches this image or the ARC charts (the check reads HTTP chart repositories only, not OCI).
+- **ARC charts.** Helm does not update CRDs, so GitHub documents an uninstall and a new install. The playbook refuses an in-place version change. Steps: delete the variable `CI_RUNNER`, run steps 2 to 5 of "Removal", merge the version change (`ci_runner_chart_version` and the controller digest), run the playbook, repeat the isolation test.
+- **Rotating the App key:** generate a second key in the App, replace the SOPS variable, run playbook 56, check that the listener is `Running` and a job starts, then delete the old key in the App.
+
+#### Adding another private repository
+
+1. Repeat the disk and memory calculation of ADR 0006: two runners of the current size overcommit the memory of mba2, so a second repository needs smaller runners or another placement. Then check who can push to the repository: each of them can run code on mba2.
+2. Copy `cluster/ci-runner/homelab-finance/`, change the two namespace names, and add both to `policy/kubernetes/namespace-allowlist.rego`, `scripts/validate-manifests.sh` and the conftest list in `.github/workflows/ci.yml`.
+3. Add an entry to `ci_runner_repositories` in playbook 56, with its own `credential_prefix`. Create a **new** GitHub App for it; never install one App on two repositories.
+
+The name of a private repository becomes public with these files, because this repository is public.
+
+#### Removal
+
+Order matters: the controller has to clean up its own finalizers before it goes.
+
+```bash
+gh variable delete CI_RUNNER -R doemefu/homelab-finance                  # 1. back to GitHub-hosted runners
+helm -n ci-finance uninstall homelab-cluster --wait                      # 2. scale set
+kubectl -n ci-finance get autoscalingrunnersets,ephemeralrunners,pods    # 3. must be empty before step 4
+helm -n ci-finance-system uninstall ci-finance-system --wait             # 4. controller
+# 5. only when no other repository is registered:
+kubectl get crd -o name | grep 'actions.github.com' | xargs kubectl delete
+# 6. only for a final removal:
+kubectl delete -k cluster/ci-runner/homelab-finance
+kubectl delete -k cluster/ci-runner/shared                               # not while another repository is registered
+```
+
+For a final removal also delete the GitHub App (this invalidates its key) and the three SOPS variables.
+
 ### Growing the PostgreSQL volume (data-postgresql-0, homelab#359)
 
 Owner decision 2026-11-09 (homelab-data-service#57): the shared PostgreSQL volume `data-postgresql-0` (namespace `apps`) grows from 5 GiB to 10 GiB before the web analytics go-live (Epic #348). All steps here change the live cluster and are the owner's (or the main session's with an explicit go).

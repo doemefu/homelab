@@ -1,0 +1,17 @@
+# Second barrier behind maxRunners: one runner pod per repository, no volumes, no Services. While the previous pod is still
+# terminating, the controller waits 30 s and tries again.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: default
+spec:
+  hard:
+    pods: "1"
+    requests.cpu: "1"
+    requests.memory: 3Gi
+    requests.ephemeral-storage: 5Gi
+    limits.cpu: "3"
+    limits.memory: 3Gi
+    limits.ephemeral-storage: 5Gi
+    persistentvolumeclaims: "0"
+    services: "0"

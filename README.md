@@ -251,6 +251,7 @@ infra/
     52_n8n.yml                 # n8n deployment (Ansible-managed)
     53_litellm.yml            # LiteLLM deployment (Ansible-managed)
     54_club_assistant.yml     # Open WebUI / Club Assistant deployment (Ansible-managed)
+    56_ci_runner.yml          # Optional: self-hosted CI runner for private repositories (ADR 0006, proposed)
     59_app_services.yml       # App secrets and bootstrap (auth, n8n, litellm)
   roles/
     base/                     # Hostname, timezone, NTP, packages, unattended-upgrades
@@ -293,6 +294,7 @@ cluster/
       deployment.yaml
       service.yaml
       kustomization.yaml
+  ci-runner/                  # CI runner namespaces and policies (56_ci_runner.yml, not Flux; ADR 0006, proposed)
   monitoring/                 # Plain monitoring manifests
     coroot-node-agent/         # Ansible-managed (41_monitoring.yml): DaemonSet, Service, ServiceMonitor
   platform/                   # Helm chart references (remote charts)
@@ -319,7 +321,7 @@ docs/                        # Architecture and planning documents
   100-web-analytics.md        # Web analytics cross-repo contract (canonical)
   090-disaster-recovery.md    # Rebuild order from git + backups, scenarios, RTO/RPO, gaps (draft)
   fleet-invariants.md         # Rules every service keeps across repos (INV-LOGOUT-1: ID tokens are never bearers)
-  adr/                        # ADRs (0002 network telemetry ownership, 0003 MCP hub authorization, 0004 k3s datastore (accepted); 0001 in the parent workspace)
+  adr/                        # ADRs (0002 network telemetry ownership, 0003 MCP hub authorization, 0004 k3s datastore (accepted), 0006 self-hosted CI runner (proposed); 0001 in the parent workspace)
   plans/                      # Feature plans
   specs/                      # Architecture specifications
 

@@ -1,0 +1,45 @@
+# Runner pods execute repository code. No ingress; egress only to cluster DNS and public HTTPS. Pods, Services, nodes,
+# the Kubernetes API and the LAN are all inside the excluded ranges.
+# LIMITS: a NetworkPolicy knows addresses, not host names, so a job can still send data to any public HTTPS server or
+# through DNS lookups, and it reaches our own public host names like any internet client. The policy controller
+# programs a new pod shortly after it starts, so the first moments of a pod are not covered.
+# Kubernetes always admits traffic from the pod's own node to the pod.
+# Test after every k3s upgrade: DEPLOYMENT.md "CI runner".
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 443

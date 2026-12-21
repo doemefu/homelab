@@ -15,6 +15,9 @@ allowed_namespaces := {
     "kube-system",
     "flux-system",
     "default",
+    # Self-hosted CI runner, two per registered repository (docs/adr/0006-self-hosted-ci-runner.md).
+    "ci-finance",
+    "ci-finance-system",
 }
 
 # Kinds that are cluster-scoped (have no metadata.namespace) and must be
