@@ -70,6 +70,8 @@ jobs:
             ansible:
               - 'infra/**'
               - '.ansible-lint'
+              # ansible-lint also applies the rules of this file.
+              - '.yamllint'
               - 'ansible.cfg'
               # The ansible-lint and ansible-core pins live in this file.
               - '.github/workflows/ci.yml'
