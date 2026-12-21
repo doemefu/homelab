@@ -667,7 +667,7 @@ passes when every dependency is `success` or `skipped` and fails on any
 | Lint GitHub Workflows | `actionlint` over `.github/workflows/`. |
 | Check Action Pins | `scripts/check-action-pins.py`: parses `.github/workflows/`; every `uses` value is a local path, `owner/repo@<40-hex SHA>` or `docker://…@sha256:<digest>`. |
 | Ansible Lint | `ansible-lint` (production profile) over `infra/`. |
-| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
+| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, the plain monitoring manifests and the root `cluster/` kustomization (the generated Flux bundle), validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
 | Test Prometheus Rules | `scripts/promtool-test-rules.sh`: `promtool check rules` and the unit tests in `cluster/values/tests/*.test.yml` for the custom rules in `cluster/values/kube-prometheus-stack.yaml`. Runs when that file, the tests, the script or `ci.yml` change. |
 | Enforce Cluster Policies | Conftest/OPA policies in `policy/kubernetes/` enforcing the CLAUDE.md non-negotiables (no `:latest`, resource limits in `apps`, namespace allowlist, no `cluster-admin` for `apps` subjects). |
 
@@ -705,12 +705,12 @@ scripts/validate-manifests.sh
 pip install "pyyaml==6.0.3"
 PROMTOOL=/path/to/promtool scripts/promtool-test-rules.sh
 
-# Cluster policies — CI evaluates each per-app overlay with --all-namespaces
+# Cluster policies — CI evaluates each rendered directory with --all-namespaces
 brew install conftest
 conftest verify --policy policy/kubernetes/
 for d in cluster/apps/auth-service cluster/apps/device-service cluster/apps/data-service \
          cluster/apps/mcp-hub cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
-         cluster/apps; do
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/apps cluster; do
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
 ```
