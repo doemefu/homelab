@@ -5317,6 +5317,9 @@ kubectl -n longhorn-system logs -l app=longhorn-manager --prefix --tail=-1 --sin
 - **Risk:** if the node is only cut off from the network and not dead, the pod runs twice until the
   connection is back. What the cut-off side writes in that time is lost, and n8n can run workflows twice.
   When you know that a node is cut off but still running, switch it off.
+- **A stopped `k3s-agent` has the same effect:** its containers keep running (`KillMode=process`), and
+  Longhorn starts second copies elsewhere. Drain a node before you stop the agent for more than a few
+  minutes.
 
 **Manual fallback,** if pods stay in `Terminating` for more than 15 minutes. Only when the node is really
 powered off (check it on site): the taint tells Kubernetes that nothing runs there any more.
