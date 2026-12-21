@@ -5312,10 +5312,11 @@ kubectl get pods -A -o wide | grep Terminating
 kubectl -n longhorn-system logs -l app=longhorn-manager --prefix --tail=-1 --since=30m | grep 'on downed node'
 ```
 
-- **Does not help** when the only healthy replica of a volume is on the dead node (Prometheus on mba1,
-  #407), or when the node stays `Ready` without a pod network (#412).
-- **Risk:** Longhorn only sees that the node does not answer. If the node still runs but is cut off from
-  the network, a workload can run twice for a short time.
+- **Needs a healthy replica on another node.** It does not help Prometheus on mba1 (#407) or PostgreSQL
+  while its volume has one replica (#419), and not when the node stays `Ready` without a pod network (#412).
+- **Risk:** if the node is only cut off from the network and not dead, the pod runs twice until the
+  connection is back. What the cut-off side writes in that time is lost, and n8n can run workflows twice.
+  When you know that a node is cut off but still running, switch it off.
 
 **Manual fallback,** if pods stay in `Terminating` for more than 15 minutes. Only when the node is really
 powered off (check it on site): the taint tells Kubernetes that nothing runs there any more.
