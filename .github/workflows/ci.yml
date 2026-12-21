@@ -54,6 +54,7 @@ jobs:
       yaml: ${{ steps.filter.outputs.yaml }}
       shell: ${{ steps.filter.outputs.shell }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      images: ${{ steps.filter.outputs.images }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,6 +97,13 @@ jobs:
             workflows:
               - '.github/workflows/**'
               - 'scripts/check-action-pins.py'
+            images:
+              - 'cluster/**'
+              - 'infra/playbooks/**'
+              - 'infra/roles/**'
+              - 'scripts/check-image-pins.py'
+              - 'scripts/tests/**'
+              - '.github/workflows/ci.yml'
 
   # ---------------------------------------------------------------------------
   # Lint: cheap, fast, parallel. Each is its own status check so PR reviewers
@@ -197,6 +205,31 @@ jobs:
         run: pip install "pyyaml==6.0.3"
       - name: Fail on any uses ref that is not pinned to a full commit SHA
         run: python3 scripts/check-action-pins.py .github/workflows
+
+  # ---------------------------------------------------------------------------
+  # Container image pins (#84, #273): scripts/check-image-pins.py fails when an
+  # image reference has no tag or digest, or when its "Pinned <version>" comment
+  # differs from the tag. It reads the source files, so it also covers the images
+  # that conftest never sees (50_apps_infra.yml, the cloudflared Helm values).
+  # ---------------------------------------------------------------------------
+  check-image-pins:
+    name: Check Image Pins
+    needs: detect-changes
+    if: needs.detect-changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (pinned)
+        run: pip install "pyyaml==6.0.3"
+      - name: Unit-test the check
+        run: python3 -m unittest discover -s scripts/tests
+      - name: Fail on image references without digest or with a stale comment
+        run: python3 scripts/check-image-pins.py
 
   # ---------------------------------------------------------------------------
   # Ansible lint (migrated from the standalone ansible-lint.yml workflow).
@@ -385,6 +418,7 @@ jobs:
       - lint-shell
       - lint-workflows
       - check-action-pins
+      - check-image-pins
       - ansible-lint
       - validate-kubernetes-manifests
       - test-prometheus-rules

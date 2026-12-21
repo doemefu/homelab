@@ -25,13 +25,13 @@ spec:
         - name: litellm
           # Avoid 1.82.7 and 1.82.8 (malicious releases on PyPI, March 2026).
           # The non_root image auto-migrates the Postgres schema on startup (prisma migrate deploy).
-          # Pinned v1.102.2 (#305, 2026-11-03): patch release of v1.102.1 that fixes GHSA-7hp6-4w63-5g45
+          # Tag and digest are bumped by Dependabot; the version is named only in the image line (#273).
+          # Never go below v1.102.2 (#305, 2026-11-03): it fixes GHSA-7hp6-4w63-5g45
           # (high; experimental-UI and CLI session tokens get their own AES-GCM context; the default SSO
           # UI session used here is unaffected).
           # No '-stable' suffix since v1.84.0 (weekly releases bump MINOR). Newer than v1.98.0, so it keeps
           # the CVE-2026-49468 fix (critical host-header auth bypass) + 4 further advisory fixes since 1.83.7.
-          # Multi-arch index digest sha256:b485a445ad2b53cae19df83e6e90b3f05ffc4394fe7039b76249fa60d00d181b
-          # (linux/amd64 + linux/arm64) resolved 2026-11-03 via the registry API.
+          # The digest is the multi-arch index (linux/amd64 + linux/arm64).
           image: docker.litellm.ai/berriai/litellm-non_root:v1.102.2@sha256:b485a445ad2b53cae19df83e6e90b3f05ffc4394fe7039b76249fa60d00d181b
           args:
             - "--config"
