@@ -266,7 +266,7 @@ and digest** (`repo:tag@sha256:...`), not tag alone — a tag can be
 repointed upstream/registry-side without changing what's in git, but a
 digest can't. The `image:`/`image.tag` line with its multi-arch **index**
 digest is the source of truth. The comment above it says what matters for
-an upgrade. It names no version or digest for the images that Dependabot
+an upgrade. Leave version and digest out of it for the images that Dependabot
 bumps (open-webui, litellm, n8n), because Dependabot changes only the
 image line. If a comment does say "Pinned <version>" or names a digest, it
 must match: the CI job `Check Image Pins` fails otherwise.

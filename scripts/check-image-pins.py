@@ -14,7 +14,8 @@ bumps: it changes the reference, never the comment.
 
 Not checked: Flux ImageRepository objects (no tag by design), the generated
 bundle in flux-system/, files with a second suffix (`name.<x>.yaml`: encrypted
-files, promtool tests), and images that a Helm chart sets by default.
+files, promtool tests), images that a Helm chart sets by default, and the
+`images:` list of a kustomization (`newTag`; not used in this repo).
 
 Usage: scripts/check-image-pins.py [directory ...]
        (default: cluster infra/playbooks infra/roles)
