@@ -32,7 +32,7 @@ The test runs of `homelab-finance` (`./mvnw -B verify`, JDK 25, SQLite, no Docke
 - **Cost:** self-hosted runners are free and do not reduce the included usage, also in private repositories ([billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)). GitHub announced a per-minute charge for them for March 2026 and postponed it in December 2025 without a new date ([announcement](https://github.com/resources/insights/2026-pricing-changes-for-github-actions)). It can come back.
 - **Public repositories:** self-hosted runners should almost never be used there, because anyone can open a pull request ([secure use](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)). In a private repository, everyone who can open a pull request can run code on the runner.
 - **Updates:** a runner more than 63 days behind a newer release gets no jobs ([reference](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners)). Actions Runner Controller switches the runner's self-update off, so the image must be bumped.
-- **No automatic fallback:** a job whose runner is missing stays queued and fails after 24 hours.
+- **No automatic fallback:** a job whose runner is missing stays queued and is cancelled after 24 hours ([limits](https://docs.github.com/en/actions/reference/limits)). `timeout-minutes` limits how long a job runs, not how long it waits.
 - **Kubernetes versions:** GitHub publishes no support matrix, and the charts set no `kubeVersion`. Controller 0.15.1 is built with the v0.37 client libraries; the cluster runs v1.32.13. It uses only core, RBAC and its own v1 CRDs, so it should work. This is not tested.
 
 ## Options
@@ -65,6 +65,7 @@ GitHub's own controller. A listener waits for jobs and starts one pod per job; t
 
 - `#419` solved: the PostgreSQL volume is healthy with two replicas, and mba2 has at least 45 GB available (disk budget below).
 - `#412` live on mba2.
+- One run of `verify` on a GitHub-hosted runner under a 3 GiB memory limit passes, and its peak memory is recorded here. The pilot repository does this in its own pull request.
 - The workflow has the switch described under "Fallback".
 - A reminder for the 63-day runner limit exists.
 
@@ -73,10 +74,10 @@ GitHub's own controller. A listener waits for jobs and starts one pod per job; t
 | Topic | Choice | Reason |
 |---|---|---|
 | Namespaces | Per repository `ci-<name>-system` (controller, listener, permanent credential copy) and `ci-<name>` (runner pods, credential Secret) | GitHub recommends separate namespaces. Repositories share only the CRDs, the PriorityClass and the node |
-| Credential | One GitHub App per repository, owned by the personal account, installed on that repository only: `Administration` read and write, `Metadata` read | GitHub's recommendation. An App issues short-lived tokens and does not expire silently. A fine-grained token needs the same `Administration` permission and expires |
-| Placement | mba2 only | mba1 carries the database. If mba2 is off, the fallback applies |
-| Resources | Request 0.5 CPU, 3 GiB memory, 5 GiB ephemeral storage. Limit 3 CPU, 3 GiB, 5 GiB | Memory request equals limit. With one runner, all memory limits on mba2 add up to about 6.1 GiB of 7.63 GiB, so the runner does not overcommit the node |
-| Parallel runs | 1 per repository, enforced twice: `maxRunners` and a ResourceQuota | One run at a time is what mba2 can carry. Two runners of this size would pass the scheduler, but overcommit the memory (limits about 9.1 GiB). A second repository therefore needs smaller runners or another placement |
+| Credential | One GitHub App per repository, owned by the personal account, installed on that repository only: `Administration` read and write, `Metadata` read | GitHub's recommendation. An App issues short-lived tokens and does not expire silently. A fine-grained token needs the same `Administration` permission and expires. This credential is the strongest argument against the runner (see below) |
+| Placement | Runner pods on mba2 only; controller and listener on any node except mba2 | mba1 carries the database. If mba2 is off, the fallback applies. The GitHub credential is not on the node that runs repository code |
+| Resources | Request 0.5 CPU, 3 GiB memory, 5 GiB ephemeral storage. Limit 3 CPU, 3 GiB, 5 GiB | Memory request equals limit. With one runner, all memory limits on mba2 add up to about 5.7 GiB of 7.63 GiB, so the runner does not overcommit the node. **Unproven:** whether 3 GiB is enough (see below) |
+| Parallel runs | 1 per repository, enforced twice: `maxRunners` and a ResourceQuota | One run at a time is what mba2 can carry. Two runners of this size would pass the scheduler, but overcommit the memory (limits about 8.7 GiB). A second repository therefore needs smaller runners or another placement |
 | Priority | PriorityClass `ci-runner`, value -1000, never preempts | Every other pod may displace a run |
 | Pod security | `restricted` enforced on both namespaces; non-root, no capabilities, no privilege escalation, seccomp `RuntimeDefault`. The runner pod has no service-account token | |
 | Network | No ingress. Egress to cluster DNS and to public addresses on TCP 443. Controller and listener also reach the Kubernetes API | Pods, Services, nodes and the LAN are in the excluded ranges |
@@ -85,7 +86,16 @@ GitHub's own controller. A listener waits for jobs and starts one pod per job; t
 
 **Disk budget on mba2:** at most 5 GiB per runner pod (work directory, container layer, logs) plus about 2 GB for the runner image (451 MB compressed; the unpacked size is an estimate), so about 7 GB. Longhorn needs 36.0 GB available for the second PostgreSQL replica (`#419`). Together that is 43.4 GB, rounded up to the gate of 45 GB. The kubelet measures ephemeral storage periodically and then evicts the pod; it is not a file system quota, so a short overshoot is possible. During an image update two images can be present.
 
-**What the credential can do:** `Administration` is the smallest permission with which a runner can be registered on a repository, but it also covers the repository's settings. Whoever reads the Secret controls that repository. It is therefore limited to one repository per App and never mounted in a runner pod. `#157` would also protect it in the datastore.
+**The GitHub credential is the strongest argument against this component.** The cluster would permanently hold a key with `Administration` write access to a private repository.
+
+- **No smaller permission is enough.** Every endpoint that registers a runner on a repository requires `Administration` write ([permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-administration)), and ARC documents the same. The narrow permission `Self-hosted runners` exists only for organizations. Moving a repository into an organization would allow it, but it changes ownership and billing, so it is not proposed here.
+- **If the key leaks,** its holder can add collaborators and deploy keys with write access, and so read and change the code; remove branch protection; register own runners that receive the repository's jobs together with their secrets; make the repository public; or delete it. The key works from anywhere until it is deleted in the App.
+- **What limits this:** one App per repository, so a leak affects one repository; the key is never mounted in a runner pod; controller and listener do not run on the runner's node. The key still sits in the cluster's datastore, unencrypted until `#157`, and so in its backups, and anyone with cluster-admin rights can read it.
+- **The only way to avoid it** is the persistent runner of option C, with its own disadvantages, or option A.
+
+**Memory is unproven.** The peak memory of `verify` has not been measured, and the pilot repository sets no heap limit. In a 3 GiB container each JVM takes at most a quarter as heap by default, about 768 MiB, and Maven and the test JVM run side by side. Whether the tests pass this way is open, hence the gate above.
+
+**Disk use** by the pilot's own numbers: JDK about 380 MB, `target/` about 70 MB, `.git` 41 MB, `~/.m2/repository` at most 1.0 GB. That is about 1.5 GB of the 5 GiB limit. The runner image contains what the Maven wrapper needs (git, sh, curl, unzip; checked in the image's Dockerfile for v2.339.1).
 
 **What the NetworkPolicy cannot do:**
 

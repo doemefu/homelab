@@ -3901,11 +3901,12 @@ Self-hosted GitHub Actions runners for **private** repositories with Actions Run
 | Per repository | namespaces `ci-<name>-system` (controller, listener) and `ci-<name>` (runner pods), from `cluster/ci-runner/<repository>/` |
 | Shared | PriorityClass `ci-runner`, four CRDs `*.actions.github.com` |
 | Charts and images | ARC charts 0.15.1 (`ci_runner_chart_version`), images pinned by digest in `cluster/values/gha-runner-scale-set*.yaml` |
+| Controller, listener | any node except mba2, so that the GitHub credential is not on the node that runs repository code |
 | Runner pod | mba2 only, one per repository, limits 3 CPU / 3 GiB / 5 GiB disk, plus about 2 GB for the image |
 
 #### First rollout
 
-1. **Gates.** homelab#419 solved and homelab#412 live. Then check the space on mba2: `kubectl -n longhorn-system get nodes.longhorn.io mba2 -o jsonpath='{.status.diskStatus.*.storageAvailable}'` must print at least `45000000000`, and `kubectl -n longhorn-system get volumes.longhorn.io` must show every two-replica volume as `healthy`.
+1. **Gates.** homelab#419 solved, homelab#412 live, and one GitHub-hosted run of the repository passed under a 3 GiB memory limit (ADR 0006). Then check the space on mba2: `kubectl -n longhorn-system get nodes.longhorn.io mba2 -o jsonpath='{.status.diskStatus.*.storageAvailable}'` must print at least `45000000000`, and `kubectl -n longhorn-system get volumes.longhorn.io` must show every two-replica volume as `healthy`.
 2. **GitHub App.** GitHub → Settings → Developer settings → GitHub Apps → New GitHub App. Webhook: not active. Repository permissions: `Administration` read and write, `Metadata` read-only, nothing else. "Only on this account". Generate a private key, then install the App on **only** `homelab-finance`. Note the App ID and the installation ID (last part of the installation page's URL).
 3. **SOPS** (owner only), three variables: `ci_runner_finance_app_id`, `ci_runner_finance_app_installation_id` (both as quoted strings), `ci_runner_finance_app_private_key` (the whole PEM file as a block). Then delete the downloaded key file.
 4. **Playbook:** `ansible-playbook infra/playbooks/56_ci_runner.yml`. The first run cannot use `--check`, because the namespaces do not exist yet. It stops before it changes anything if a variable is missing or the repository is public. A second run must report `changed=0`.
@@ -3921,7 +3922,7 @@ gh variable set CI_RUNNER -R doemefu/homelab-finance --body homelab-cluster   # 
 gh variable delete CI_RUNNER -R doemefu/homelab-finance                       # new runs use GitHub again
 ```
 
-**When mba2 or the cluster is down:** delete the variable, cancel the queued runs (`gh run list -R doemefu/homelab-finance --status queued`, `gh run cancel <id>`), and start them again (`gh run rerun <id>`; if the run is still sent to the cluster, push a commit instead). A run that was in progress when the node died fails and has to be started again too. Nothing switches automatically, and a queued job fails only after 24 hours.
+**When mba2 or the cluster is down:** delete the variable, cancel the queued runs (`gh run list -R doemefu/homelab-finance --status queued`, `gh run cancel <id>`), and start them again (`gh run rerun <id>`; if the run is still sent to the cluster, push a commit instead). A run that was in progress when the node died fails and has to be started again too. Nothing switches automatically, and GitHub cancels a queued job only after 24 hours. `timeout-minutes` does not help here: it limits the running time, not the waiting time.
 
 #### Isolation test
 
@@ -3956,6 +3957,8 @@ Every internal target must be `blocked`. A single `REACHABLE` line means: delete
 - **Runner image, at least every two months.** GitHub sends no jobs to a runner that is more than 63 days behind a newer [release](https://github.com/actions/runner/releases). Change tag and index digest in `cluster/values/gha-runner-scale-set.yaml` by PR, then run playbook 56. Neither Dependabot nor the Helm chart check watches this image or the ARC charts (the check reads HTTP chart repositories only, not OCI).
 - **ARC charts.** Helm does not update CRDs, so GitHub documents an uninstall and a new install. The playbook refuses an in-place version change. Steps: delete the variable `CI_RUNNER`, run steps 2 to 5 of "Removal", merge the version change (`ci_runner_chart_version` and the controller digest), run the playbook, repeat the isolation test.
 - **Rotating the App key:** generate a second key in the App, replace the SOPS variable, run playbook 56, check that the listener is `Running` and a job starts, then delete the old key in the App.
+
+- **If the App key may have leaked:** delete the key in the App's settings at once (or uninstall the App from the repository), then check the repository's collaborators, deploy keys, runners, webhooks and branch protection. Whoever had the key could change all of them.
 
 #### Adding another private repository
 

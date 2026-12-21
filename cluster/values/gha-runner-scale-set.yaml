@@ -9,6 +9,15 @@ githubConfigSecret: github-app
 
 listenerTemplate:
   spec:
+    # Never on the runner's node: the listener holds the GitHub App key, and repository code runs on mba2.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values: ["mba2"]
     securityContext:
       runAsNonRoot: true
       runAsUser: 65532

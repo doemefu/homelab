@@ -7,6 +7,16 @@ image:
 
 replicaCount: 1
 
+# Never on the runner's node: this pod can read the GitHub App key, and repository code runs on mba2.
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: NotIn
+              values: ["mba2"]
+
 flags:
   logLevel: info
   logFormat: json
