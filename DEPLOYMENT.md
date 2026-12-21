@@ -5139,18 +5139,21 @@ wins logind's lexical merge and Ubuntu's file is left untouched.
 **Rollout order matters**: `10_base.yml` (logind delay) before `20_k3s.yml` (kubelet), and one node
 at a time — mba2 first, mba1 at least 60 minutes later.
 
-**Before the first rollout: check the PostgreSQL volume.** The reboot script looks only at the uptime,
-not at the storage. A node that is already up for more than 3.5 days reboots at its next slot after the
-rollout, even if it holds the only replica of a volume. On the first install the timer waits for that
-slot; if `/var/lib/systemd/timers/stamp-homelab-scheduled-reboot.timer` is left over from an earlier
-install, a missed slot is caught up **immediately** (`Persistent=true`). Order:
+**Before the first rollout: check the storage.** The reboot script looks only at the uptime, not at the
+storage (known gap, #427). A node that is already up for more than 3.5 days reboots at its next slot
+after the rollout, even if it holds the only replica of a volume. On the first install the timer waits
+for that slot; if `/var/lib/systemd/timers/stamp-homelab-scheduled-reboot.timer` is left over from an
+earlier install, a missed slot is caught up **immediately** (`Persistent=true`). Every reboot of the node
+that runs PostgreSQL stops the database and everything that uses it for a few minutes, also with two
+replicas. Always use `-l <node>`, never both MacBooks at once. Order:
 
 1. Bring the PostgreSQL volume back to two replicas (#419: prune unused images on mba2, Longhorn then
    rebuilds by itself) and wait for `healthy`:
    `kubectl -n longhorn-system get volumes.longhorn.io -o wide`
 2. mba2. If step 1 takes too long and the 5-day mark of mba2 is near, mba2 can go first, as long as it
    does not hold the only healthy replica of any volume.
-3. mba1, only when every two-replica volume is `healthy` again after the reboot of mba2.
+3. mba1 later: only with someone at home, and when every two-replica volume is `healthy` again after the
+   reboot of mba2. It then reboots about every 4 days.
 
 ```bash
 # mba2 first. --diff is safe here.
@@ -5321,7 +5324,7 @@ ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check --chec
 ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check
 ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check    # second run: changed=0
 ssh ansible@<mba-ip> "systemctl list-timers homelab-overlay-check.timer; cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
-# expect homelab_overlay_up 1; then the same for mba1, then the alerts:
+# expect homelab_overlay_up 1; then the same with -l mba1, then the alerts:
 ansible-playbook infra/playbooks/41_monitoring.yml
 ```
 
@@ -5331,20 +5334,22 @@ delay, and it restarts `systemd-logind` when those files change. Where they are 
 controlled reboots (#102)" first. To apply them without the self-heal, use
 `--tags mac_tweaks --skip-tags overlay_check`.
 
-**Drill** (mba2, not between 02:00 and 05:30; pods on mba2 lose the pod network for up to 5 minutes):
+**Drill** (mba2, not between 02:00 and 05:30). Pods on mba2 lose the pod network for up to 5 minutes; if
+auth-service runs there, no login works during that time:
 
 ```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=mba2   # what the drill interrupts
 ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"
 # after 3 to 5 minutes: one restart in the log, homelab_overlay_up back to 1, NodeOverlayHealed in Discord
 ```
 
-**Switch off** (JSON form: `key=false` would be the string `"false"`):
+**Switch off** (one node at a time; JSON form, because `key=false` would be the string `"false"`):
 
 ```bash
 # metrics and alerts only, no restarts
-ansible-playbook infra/playbooks/10_base.yml -l mac --tags overlay_check -e '{"mac_tweaks_overlay_heal_enabled": false}'
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_heal_enabled": false}'
 # remove everything (timer, units, script, metrics file)
-ansible-playbook infra/playbooks/10_base.yml -l mac --tags overlay_check -e '{"mac_tweaks_overlay_check_enabled": false}'
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_check_enabled": false}'
 ```
 
 ---
