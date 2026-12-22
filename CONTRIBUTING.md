@@ -264,11 +264,12 @@ The 9 platform images (open-webui, litellm, n8n, cloudflared, pgvector,
 postgres-exporter, mosquitto, mosquitto-exporter, coroot-node-agent) are pinned by **tag
 and digest** (`repo:tag@sha256:...`), not tag alone — a tag can be
 repointed upstream/registry-side without changing what's in git, but a
-digest can't. Each pin's comment records the multi-arch **index**
-digest and the date it was resolved; it does not repeat the
-per-platform digests (those are a point-in-time implementation detail
-of the index, not separately re-verified — the `image:`/`image.tag`
-line's index digest is the actual source of truth).
+digest can't. The `image:`/`image.tag` line with its multi-arch **index**
+digest is the source of truth. The comment above it says what matters for
+an upgrade. Leave version and digest out of it for the images that Dependabot
+bumps (open-webui, litellm, n8n), because Dependabot changes only the
+image line. If a comment does say "Pinned <version>" or names a digest, it
+must match: the CI job `Check Image Pins` fails otherwise.
 
 **Locations:**
 - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml` — `image:` field
@@ -289,9 +290,12 @@ line's index digest is the actual source of truth).
    line is the index digest to use in `repo:tag@sha256:<digest>`). If either
    architecture is missing, do not pin (the image wouldn't run on part of the cluster).
 2. Update the `image:` (or `image.tag`) line to `repo:<new-tag>@sha256:<index-digest>`
-   and the one-line explanatory comment above it with the new index digest + resolution date.
+   and any version, digest or resolution date in the comment above it.
 3. Validate:
-   - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml`: covered by
+   - all of them: `python3 scripts/check-image-pins.py` (CI job `Check Image Pins`) checks that
+     every image reference in `cluster/`, `infra/playbooks/` and `infra/roles/` has the form
+     `repo:tag@sha256:<64-hex-digest>` and matches its comment.
+   - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml`: also covered by
      `scripts/validate-manifests.sh` and the
      `| conftest test --policy policy/kubernetes/ --all-namespaces -` loop in
      "Reproducing each check locally" below (open-webui, litellm, and n8n are already
@@ -301,9 +305,7 @@ line's index digest is the actual source of truth).
      (pgvector, postgres-exporter, mosquitto, mosquitto-exporter): not rendered by
      `kustomize build` and out of scope for CI's `enforce-cluster-policies` job (see
      `.github/workflows/ci.yml` / `policy/kubernetes/README.md`) — run `ansible-lint
-     infra/` and manually confirm the `image:`/`image.tag` line matches
-     `repo:tag@sha256:<64-hex-digest>`. There is currently no automated policy check
-     of these 5 images' pin format (a follow-up, not part of this procedure).
+     infra/`; `check-image-pins.py` is the only automated check of these images.
 4. `ansible-playbook infra/playbooks/50_apps_infra.yml --check --diff` (or the
    matching playbook) should show only the intended image-line change, no drift.
 
@@ -639,6 +641,7 @@ detect-changes  (Detect Changed Areas — dorny/paths-filter dispatcher)
       ├─► lint-shell                      (Lint Shell Scripts)
       ├─► lint-workflows                  (Lint GitHub Workflows — actionlint)
       ├─► check-action-pins               (Check Action Pins — uses: allowlist)
+      ├─► check-image-pins                (Check Image Pins — tag, digest, comment)
       ├─► ansible-lint                    (Ansible Lint)
       ├─► validate-kubernetes-manifests   (kustomize build → kubeconform)
       ├─► test-prometheus-rules           (Test Prometheus Rules — promtool)
@@ -648,10 +651,15 @@ detect-changes  (Detect Changed Areas — dorny/paths-filter dispatcher)
                    ci-summary  (CI Summary — required status check)
 ```
 
-Path filtering keeps PRs fast: a YAML-only change skips Ansible Lint and
-kubeconform, an Ansible-only change skips kubeconform, and so on. `CI Summary`
-is the only check the branch ruleset requires; it passes when every dependency
-is `success` or `skipped` and fails on any `failure`/`cancelled`.
+Path filtering keeps PRs fast: a `cluster/`-only change skips Ansible Lint, an
+`infra/`-only change skips kubeconform and conftest (except
+`infra/roles/k3s/defaults/main.yml`, which holds the Kubernetes version), a
+docs-only change skips both, and so on. A change to `ci.yml` itself runs every
+job. The filters use `predicate-quantifier: some-with-excludes`, so a `!…`
+pattern only excludes; a file that changes a job's result must be listed in that
+job's filter. `CI Summary` is the only check the branch ruleset requires; it
+passes when every dependency is `success` or `skipped` and fails on any
+`failure`/`cancelled`.
 
 ### What each check enforces
 
@@ -661,8 +669,9 @@ is `success` or `skipped` and fails on any `failure`/`cancelled`.
 | Lint Shell Scripts | `shellcheck` (pinned version; release asset checked against a pinned sha256) over `scripts/`. |
 | Lint GitHub Workflows | `actionlint` over `.github/workflows/`. |
 | Check Action Pins | `scripts/check-action-pins.py`: parses `.github/workflows/`; every `uses` value is a local path, `owner/repo@<40-hex SHA>` or `docker://…@sha256:<digest>`. |
+| Check Image Pins | `scripts/check-image-pins.py`: every container image reference in `cluster/`, `infra/playbooks/` and `infra/roles/` has a tag and a digest, and a "Pinned <version>" comment or a digest in the comment matches it. |
 | Ansible Lint | `ansible-lint` (production profile) over `infra/`. |
-| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
+| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, the plain monitoring manifests and the root `cluster/` kustomization (the generated Flux bundle), validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
 | Test Prometheus Rules | `scripts/promtool-test-rules.sh`: `promtool check rules` and the unit tests in `cluster/values/tests/*.test.yml` for the custom rules in `cluster/values/kube-prometheus-stack.yaml`. Runs when that file, the tests, the script or `ci.yml` change. |
 | Enforce Cluster Policies | Conftest/OPA policies in `policy/kubernetes/` enforcing the CLAUDE.md non-negotiables (no `:latest`, resource limits in `apps`, namespace allowlist, no `cluster-admin` for `apps` subjects). |
 
@@ -687,6 +696,10 @@ actionlint
 # Action pins (allowlist; needs PyYAML, CI pins pyyaml==6.0.3)
 python3 scripts/check-action-pins.py
 
+# Container image pins (needs PyYAML as above)
+python3 -m unittest discover -s scripts/tests
+python3 scripts/check-image-pins.py
+
 # Ansible
 ansible-lint infra/
 
@@ -700,12 +713,12 @@ scripts/validate-manifests.sh
 pip install "pyyaml==6.0.3"
 PROMTOOL=/path/to/promtool scripts/promtool-test-rules.sh
 
-# Cluster policies — CI evaluates each per-app overlay with --all-namespaces
+# Cluster policies — CI evaluates each rendered directory with --all-namespaces
 brew install conftest
 conftest verify --policy policy/kubernetes/
 for d in cluster/apps/auth-service cluster/apps/device-service cluster/apps/data-service \
          cluster/apps/mcp-hub cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
-         cluster/apps; do
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/apps cluster; do
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
 ```

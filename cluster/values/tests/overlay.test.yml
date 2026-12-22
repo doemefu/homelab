@@ -1,0 +1,95 @@
+# promtool unit tests for additionalPrometheusRulesMap.homelab-overlay in
+# cluster/values/kube-prometheus-stack.yaml (homelab#412).
+# Run: scripts/promtool-test-rules.sh (extracts the rules into rules.yaml). CI: `Test Prometheus Rules`.
+rule_files:
+  - rules.yaml
+evaluation_interval: 1m
+tests:
+  # Down from minute 5 on: pending at 14m, firing at 15m.
+  - interval: 1m
+    input_series:
+      - series: homelab_overlay_up{node="mba2"}
+        values: '1x4 0x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: NodeOverlayDown
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: NodeOverlayDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: mba2
+            exp_annotations:
+              summary: mba2 has lost the pod network and the self-heal did not restore it
+              description: >-
+                Pods on mba2 cannot reach pods on other nodes; the node is still Ready, so
+                Kubernetes keeps scheduling there. Check on the node: `ip -br a show flannel.1; ip route
+                show dev flannel.1` and `journalctl -u homelab-overlay-check -n 20`. Fix: `sudo systemctl
+                restart k3s-agent`. Runbook in DEPLOYMENT.md "Pod network lost on a MacBook node (#412)".
+  # A 5-minute dip that the self-heal repairs: never fires.
+  - interval: 1m
+    input_series:
+      - series: homelab_overlay_up{node="mba2"}
+        values: '1x4 0x4 1x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NodeOverlayDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: NodeOverlayDown
+        exp_alerts: []
+  # One restart by the self-heal: fires at once and clears after an hour.
+  - interval: 1m
+    input_series:
+      - series: homelab_overlay_heal_restarts_total{node="mba2"}
+        values: '0x9 1x120'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: NodeOverlayHealed
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: NodeOverlayHealed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: mba2
+            exp_annotations:
+              summary: The self-heal restarted k3s-agent on mba2
+              description: >-
+                mba2 had lost the pod network. Usual cause: the USB Ethernet adapter dropped
+                off the bus (`journalctl -k | grep -i usb`). If this repeats, replace the adapter or the
+                cable. Runbook in DEPLOYMENT.md "Pod network lost on a MacBook node (#412)".
+      - eval_time: 80m
+        alertname: NodeOverlayHealed
+        exp_alerts: []
+  # A reboot resets the counter from 1 to 0: that is not a restart.
+  - interval: 1m
+    input_series:
+      - series: homelab_overlay_heal_restarts_total{node="mba2"}
+        values: '1x70 0x30'
+    alert_rule_test:
+      - eval_time: 75m
+        alertname: NodeOverlayHealed
+        exp_alerts: []
+  # The check stopped at minute 10 (last run = 600 s): stale after 20m, firing 5 minutes later.
+  - interval: 1m
+    input_series:
+      - series: homelab_overlay_last_run_timestamp_seconds{node="mba2"}
+        values: '0+60x10 600x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: NodeOverlayCheckStale
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: NodeOverlayCheckStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              node: mba2
+            exp_annotations:
+              summary: homelab-overlay-check on mba2 has not completed for more than 10 minutes
+              description: >-
+                A lost pod network on mba2 would be neither reported nor repaired. Check
+                `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` and
+                `journalctl -u homelab-overlay-check -n 20` on the node.

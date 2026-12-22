@@ -120,16 +120,18 @@
         that:
           - item is match('^[a-z0-9-]{3,32}$')
           - item not in ['backend', 'exporter', 'homeassistant']
-          - ('mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password') in vars
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] is string
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] | length >= 24
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] is not search('[\r\n]')
+          - device_password is string
+          - device_password | length >= 24
+          - device_password is not search('[\r\n]')
         fail_msg: >-
           Device {{ item }}: the id must match [a-z0-9-]{3,32} and must not be backend, exporter or
           homeassistant, and mosquitto_{{ item | replace('-', '_') }}_mqtt_password must be set in the
           SOPS inventory (at least 24 characters, single line, e.g. openssl rand -base64 32).
           See docs/053-mqtt-device-authentication.md.
         quiet: true
+      vars:
+        # An unset password becomes '' and fails the length check.
+        device_password: "{{ lookup('ansible.builtin.vars', 'mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password', default='') }}"
       loop: "{{ mosquitto_devices }}"
       when: mqtt_auth_enabled | bool
       delegate_to: localhost
@@ -152,33 +154,6 @@
               pod-security.kubernetes.io/warn-version: v1.32
               pod-security.kubernetes.io/audit: baseline
               pod-security.kubernetes.io/audit-version: v1.32
-      delegate_to: localhost
-
-    - name: Prüfen dass sentry_dsn gesetzt ist
-      ansible.builtin.assert:
-        that:
-          - sentry_dsn is defined
-          - sentry_dsn | length > 0
-        fail_msg: >-
-          sentry_dsn ist nicht gesetzt.
-          Bitte in infra/inventory/group_vars/all.sops.yml eintragen
-          (Sentry → Project Settings → Client Keys → DSN).
-      delegate_to: localhost
-
-    # --- Sentry ---
-    - name: Sentry DSN Secret anlegen
-      kubernetes.core.k8s:
-        kubeconfig: "{{ kubeconfig }}"
-        definition:
-          apiVersion: v1
-          kind: Secret
-          metadata:
-            name: sentry-dsn
-            namespace: "{{ apps_namespace }}"
-          type: Opaque
-          stringData:
-            dsn: "{{ sentry_dsn }}"
-      no_log: true
       delegate_to: localhost
 
     # --- PostgreSQL ---
@@ -324,6 +299,28 @@
               - name: metrics
                 port: 9187
                 targetPort: 9187
+      delegate_to: localhost
+
+    # Same conditions as `kubectl rollout status` for a StatefulSet (#58), so that a bad image fails here
+    # and not silently later. Kubernetes omits status fields that are zero, hence default(0).
+    - name: PostgreSQL Rollout warten (bis zu 900s)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: apps/v1
+        kind: StatefulSet
+        name: postgresql
+        namespace: "{{ apps_namespace }}"
+      register: postgresql_sts_info
+      until: >
+        postgresql_sts_info.resources | length > 0 and
+        (postgresql_sts_info.resources[0].status.observedGeneration | default(0)) >=
+        postgresql_sts_info.resources[0].metadata.generation and
+        (postgresql_sts_info.resources[0].status.readyReplicas | default(0)) >=
+        postgresql_sts_info.resources[0].spec.replicas and
+        (postgresql_sts_info.resources[0].status.currentRevision | default('')) ==
+        (postgresql_sts_info.resources[0].status.updateRevision | default(''))
+      retries: 90
+      delay: 10
       delegate_to: localhost
 
     # --- InfluxDB 2 ---
@@ -683,6 +680,32 @@
               - name: metrics
                 port: 9234
                 targetPort: 9234
+      delegate_to: localhost
+
+    # Same conditions as in 53_litellm.yml (#58).
+    - name: Mosquitto Rollouts warten (bis zu 900s)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ item }}"
+        namespace: "{{ apps_namespace }}"
+      loop:
+        - mosquitto
+        - mosquitto-exporter
+      register: mosquitto_deploy_info
+      until: >
+        mosquitto_deploy_info.resources | length > 0 and
+        (mosquitto_deploy_info.resources[0].status.observedGeneration | default(0)) >=
+        mosquitto_deploy_info.resources[0].metadata.generation and
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0)) >=
+        mosquitto_deploy_info.resources[0].spec.replicas and
+        (mosquitto_deploy_info.resources[0].status.replicas | default(0)) <=
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0)) and
+        (mosquitto_deploy_info.resources[0].status.availableReplicas | default(0)) >=
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0))
+      retries: 90
+      delay: 10
       delegate_to: localhost
 
     # --- Prometheus ServiceMonitors ---
