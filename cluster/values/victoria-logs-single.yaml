@@ -5,6 +5,7 @@
 #
 # The HTTP API on :9428 has no authentication and serves ingest, query and metrics on one port. Access is limited by
 # cluster/monitoring/logging/networkpolicy.yaml. Never add a tunnel route or an ingress for it.
+
 # An account of its own without a token: the store does not use the Kubernetes API.
 serviceAccount:
   create: true
