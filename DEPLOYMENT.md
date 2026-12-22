@@ -71,8 +71,9 @@ ansible-playbook infra/playbooks/30_longhorn.yml
 # 4) Platform: cert-manager, Cloudflare Tunnel, Traefik
 ansible-playbook infra/playbooks/40_platform.yml
 
-# 5) Monitoring: kube-prometheus-stack
+# 5) Monitoring: kube-prometheus-stack, then the log pipeline
 ansible-playbook infra/playbooks/41_monitoring.yml
+ansible-playbook infra/playbooks/42_logging.yml
 
 # 6) Shared app infrastructure: PostgreSQL 17, InfluxDB 2, Mosquitto 2
 ansible-playbook infra/playbooks/50_apps_infra.yml
@@ -133,7 +134,7 @@ kubectl get ns
 | `kube-system` | traefik, coredns, metrics-server, svclb-* | Running |
 | `platform` | cert-manager (3x), cloudflared (2x, on different nodes) | Running |
 | `longhorn-system` | longhorn-manager (2x), longhorn-ui (2x), csi-*, engine-image, instance-manager | Running |
-| `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)") | Running |
+| `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)"), victoria-logs-0, fluent-bit-* (one per node) | Running |
 | `apps` | postgresql-0, influxdb2-0, mosquitto-*, auth-service-*, device-service-*, furchert-ch-*, data-service-*, mcp-hub-*, n8n-*, litellm-*, open-webui-* | Running |
 | `flux-system` | source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller | Running |
 
@@ -677,7 +678,8 @@ The Prometheus TSDB PVC
 namespace `monitoring`, 20 Gi, retention 14 d) is excluded from `daily-snapshot`: its TSDB
 rewrites blocks constantly, so the snapshot chain reached 46 G (7 snapshots = 40.7 G) and filled
 raspi4's 58 G SD card (raspi4 left the cluster on 2026-12-12), causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
-snapshot protection needed.
+snapshot protection needed. The VictoriaLogs volume (`server-volume-victoria-logs-0`) is in the same group, labelled
+through its Helm values: snapshots would keep logs for longer than their 14 days.
 
 - **Mechanism:** `infra/playbooks/41_monitoring.yml` labels the PVC
   `recurring-job.longhorn.io/source=enabled` and `recurring-job-group.longhorn.io/metrics=enabled`.
@@ -860,6 +862,7 @@ all volumes `healthy` (`kc -n longhorn-system get volumes.longhorn.io`).
 | postgresql (every DB client restarts; see "Growing the PostgreSQL volume", P7m) | `apps` / `sts/postgresql` | `app=postgresql` | `data-postgresql-0` | playbook 50 |
 | grafana | `monitoring` / `deploy/kube-prometheus-stack-grafana` | `app.kubernetes.io/name=grafana` | `kube-prometheus-stack-grafana` | Helm via playbook 41 |
 | prometheus: scale the Prometheus object, not the StatefulSet (the operator reverts a direct scale): `kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'` instead of the scale lines, later `1` | `monitoring` / `sts/prometheus-kube-prometheus-stack-prometheus` (status only) | `prometheus=kube-prometheus-stack-prometheus` | `prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0` | operator, playbook 41 |
+| victoria-logs | `monitoring` / `sts/victoria-logs` | `app.kubernetes.io/instance=victoria-logs` | `server-volume-victoria-logs-0` | Helm via playbook 42 |
 | a Flux-managed app with a PVC (none today) | – | – | – | Flux (10 min): `flux suspend kustomization apps` first, `flux resume kustomization apps` after |
 
 ```bash
@@ -1880,6 +1883,130 @@ scraped by the ServiceMonitor `monitoring/mcp-hub` (`41_monitoring.yml`; Service
 - **Rollback:** `helm -n monitoring rollback kube-prometheus-stack <revision before the change>`,
   `kubectl -n monitoring delete servicemonitor mcp-hub` (Ansible-applied), revert the PR. Do this
   **before** rolling the hub back below hub#90, or the 404 on `/metrics` fires `McpHubDown`.
+
+### Log pipeline (VictoriaLogs + Fluent Bit)
+
+Pod logs of the platform and of the reviewed apps, searchable in Grafana for 14 days (#120, decision record
+`docs/adr/0005-log-pipeline.md`). Phase 1 has no node journald, no access logs with client addresses and no alerting on
+log content. Logs are expendable: there is no backup.
+
+| Piece | Where |
+|-------|-------|
+| Store: VictoriaLogs, StatefulSet `victoria-logs`, port 9428, 5 Gi volume | `cluster/values/victoria-logs-single.yaml`, Helm release `victoria-logs` from `42_logging.yml` |
+| Collector: Fluent Bit, DaemonSet `fluent-bit` on every node | `cluster/values/fluent-bit.yaml`, Helm release `fluent-bit` from `42_logging.yml` |
+| StorageClass `longhorn-ssd`, NetworkPolicies | `cluster/monitoring/logging/`, applied by `42_logging.yml` |
+| Longhorn node tag `ssd` on mba1 and mba2 | `42_logging.yml` (`logging_ssd_nodes`) |
+| Grafana data source `VictoriaLogs` with its plugin, alert rules `homelab-logging` | `cluster/values/kube-prometheus-stack.yaml`, applied by `41_monitoring.yml` |
+
+#### Rollout
+
+`42_logging.yml` first, then `41_monitoring.yml` (Grafana restarts once). Off-LAN: use the prefix and the
+`-e kubeconfig=` option from "Off-LAN kubectl / Ansible Access".
+
+```bash
+ansible-playbook infra/playbooks/42_logging.yml --check --diff   # first run: 2 nodes, 3 objects and 2 releases would change
+ansible-playbook infra/playbooks/42_logging.yml
+ansible-playbook infra/playbooks/41_monitoring.yml --check --diff
+ansible-playbook infra/playbooks/41_monitoring.yml
+```
+
+Verify:
+
+```bash
+kubectl -n monitoring get pods -o wide -l 'app.kubernetes.io/instance in (victoria-logs, fluent-bit)'   # 1 store pod on mba1 or mba2, 1 collector per node
+VOL=$(kubectl -n monitoring get pvc server-volume-victoria-logs-0 -o jsonpath='{.spec.volumeName}')
+kubectl -n longhorn-system get replicas.longhorn.io -l longhornvolume="$VOL" -o custom-columns=NODE:.spec.nodeID,STATE:.status.currentState   # mba1 and mba2, never raspi5
+kubectl -n longhorn-system get volumes.longhorn.io "$VOL" --show-labels   # the metrics group, not the default group
+```
+
+Prometheus → Targets shows `victoria-logs` and three `fluent-bit` targets UP. In Grafana → Explore → `VictoriaLogs`, the
+query `_time:15m | stats by (node) count()` returns all three nodes. If the data source is missing its plugin, Grafana
+could not download it at start; restart the Grafana pod. After a week, compare memory and disk use with the values files.
+
+#### Queries (LogsQL)
+
+Grafana → Explore → data source `VictoriaLogs`. Every record has `node`, `namespace`, `pod`, `container`, `stream`
+(`stdout` or `stderr`) and the message.
+
+```
+{namespace="apps", container="device-service"} error
+{namespace="flux-system"} (error or failed)
+{node="raspi5", namespace="longhorn-system"} -info
+{namespace="apps", container="postgresql"} "ERROR:"
+* | stats by (namespace, container) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 10
+```
+
+Without Grafana: `kubectl -n monitoring port-forward pod/victoria-logs-0 9428:9428`, then http://localhost:9428/select/vmui.
+
+#### What is collected
+
+- **Everything in `monitoring`, `platform`, `kube-system`, `flux-system` and `longhorn-system`,** except Fluent Bit's own log.
+- **In `apps` only the containers named in the `Path` list** of `cluster/values/fluent-bit.yaml`. A new app is not
+  collected until someone adds it.
+- **Left out on purpose:** LiteLLM (may contain request content), Open WebUI and mosquitto (client addresses; phase 2).
+  mcp-hub, club-mcp and n8n are not in the list until their log content has been reviewed and the owner agrees.
+- **Dropped lines:** Grafana lines with `remote_addr=` or `uname=`, cloudflared lines whose URL has a query string,
+  PostgreSQL statement, detail and context lines, and device-service control payloads.
+
+**Before adding a container,** check that its log has no client addresses, user names, tokens or request content, at the
+log level in use. Add it to `Path`, add drop rules if needed, and extend the cases in `scripts/test-log-pipeline.py`
+(CI job `Test Log Pipeline`). Raising the log level of a collected app needs the same check. Stored records cannot be
+removed one by one here (the delete API is off): if something sensitive was logged, fix the source and remove the
+volume (see "Removal").
+
+#### Retention and limits
+
+| Limit | Value | Effect |
+|---|---|---|
+| Time | 14 days | Older days are dropped |
+| Disk use | 3 GiB | The oldest days are dropped, but at least the last two are always kept |
+| Free space | 512 MiB | The store stops accepting logs; `LogStoreReadOnly` fires |
+| Buffer per node | 100 MB on disk (`/var/lib/homelab-fluent-bit`), about 32 MB in memory | The oldest records are dropped; `LogRecordsDropped` fires |
+
+The volume has two replicas, on mba1 and mba2 only. While one of them is down the volume stays degraded, because
+raspi5's SD card is never used. The pod runs on either Mac.
+
+#### Alerts
+
+- **`LogShippingStalled`** (30 min without a delivered record, then 15 min): all nodes at once means the store; look at
+  `kubectl -n monitoring describe pod victoria-logs-0` and the Longhorn volume. One node means its Fluent Bit pod; look at
+  `kubectl -n monitoring logs <pod>` and delete the pod to restart it.
+- **`LogRecordsDropped`**: the store was away for longer than the buffer lasts, or one source floods. Run the last query
+  above to find the largest source.
+- **`LogStoreReadOnly`**: also a flood. Lower `retentionDiskSpaceUsage`, or drop the source in `fluent-bit.yaml`; run 42.
+
+#### Access
+
+VictoriaLogs has no authentication and no public route. The NetworkPolicy admits only the pods of Fluent Bit, Grafana and
+Prometheus. Two limits: one port serves writes, reads and metrics, so the policy cannot separate these; and Kubernetes
+always admits traffic from the pod's own node. Every Grafana user can query all logs.
+
+Fluent Bit runs as root (the log files are readable by root only) but without capabilities, with a read-only root
+filesystem, without a Kubernetes API token, and with only the two log directories mounted read-only.
+
+#### Rollback
+
+- **A bad change:** `helm -n monitoring history victoria-logs` (or `fluent-bit`), then
+  `helm -n monitoring rollback <release> <revision>`, and revert the PR.
+- **Stop collecting now:** `helm -n monitoring uninstall fluent-bit`. The stored logs stay searchable. Running 42 again
+  resumes where the collector stopped, as far as the node still has the files.
+
+#### Removal
+
+This deletes the logs. Revert the change in `cluster/values/kube-prometheus-stack.yaml` first and run
+`41_monitoring.yml`, so that the data source and the rules go away.
+
+```bash
+helm -n monitoring uninstall fluent-bit
+helm -n monitoring uninstall victoria-logs
+kubectl -n monitoring delete pvc server-volume-victoria-logs-0   # deletes the Longhorn volume too (reclaimPolicy Delete)
+kubectl delete -k cluster/monitoring/logging
+# on every node:
+sudo rm -r /var/lib/homelab-fluent-bit
+```
+
+Then remove the tag `ssd` from mba1 and mba2 in the Longhorn UI (Node → Edit node and disks). The plugin stays on the
+Grafana volume until `grafana cli plugins remove victoriametrics-logs-datasource` is run in the Grafana container.
 
 ### coroot-node-agent (NM-2)
 

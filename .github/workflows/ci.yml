@@ -55,6 +55,7 @@ jobs:
       cluster: ${{ steps.filter.outputs.cluster }}
       policy: ${{ steps.filter.outputs.policy }}
       promrules: ${{ steps.filter.outputs.promrules }}
+      logpipeline: ${{ steps.filter.outputs.logpipeline }}
       yaml: ${{ steps.filter.outputs.yaml }}
       shell: ${{ steps.filter.outputs.shell }}
       workflows: ${{ steps.filter.outputs.workflows }}
@@ -92,6 +93,12 @@ jobs:
               - 'cluster/values/kube-prometheus-stack.yaml'
               - 'cluster/values/tests/**'
               - 'scripts/promtool-test-rules.sh'
+              - '.github/workflows/ci.yml'
+            logpipeline:
+              - 'cluster/values/victoria-logs-single.yaml'
+              - 'cluster/values/fluent-bit.yaml'
+              - 'infra/playbooks/42_logging.yml'
+              - 'scripts/test-log-pipeline.py'
               - '.github/workflows/ci.yml'
             yaml:
               - '**/*.yml'
@@ -350,6 +357,41 @@ jobs:
         run: scripts/promtool-test-rules.sh
 
   # ---------------------------------------------------------------------------
+  # End-to-end test of the log pipeline (#120): scripts/test-log-pipeline.py runs
+  # the pinned Fluent Bit and VictoriaLogs images with the config rendered from
+  # the pinned charts, and checks which made-up log lines reach the store. The
+  # Helm version is the one the playbooks are run with (Helm 3).
+  # ---------------------------------------------------------------------------
+  test-log-pipeline:
+    name: Test Log Pipeline
+    needs: detect-changes
+    if: needs.detect-changes.outputs.logpipeline == 'true'
+    runs-on: ubuntu-latest
+    env:
+      HELM_VERSION: v3.22.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (pinned)
+        run: pip install "pyyaml==6.0.3"
+      - name: Install Helm (pinned + checksum-verified)
+        env:
+          HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+        run: |
+          set -euo pipefail
+          asset="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/${asset}"
+          echo "${HELM_SHA256}  ${asset}" | sha256sum -c -
+          sudo tar -xzf "${asset}" -C /usr/local/bin --strip-components=1 linux-amd64/helm
+          rm -f "${asset}"
+      - name: Run the pipeline and compare the stored records
+        run: python3 scripts/test-log-pipeline.py
+
+  # ---------------------------------------------------------------------------
   # Conftest/OPA policies that encode CLAUDE.md non-negotiables. Triggered by
   # cluster/** OR policy/** changes (a policy edit must rerun its own gate).
   # ---------------------------------------------------------------------------
@@ -409,6 +451,7 @@ jobs:
                    cluster/apps/open-webui \
                    cluster/apps/club-mcp \
                    cluster/monitoring/coroot-node-agent \
+                   cluster/monitoring/logging \
                    cluster/apps \
                    cluster; do
             echo "::group::conftest $d"
@@ -437,6 +480,7 @@ jobs:
       - ansible-lint
       - validate-kubernetes-manifests
       - test-prometheus-rules
+      - test-log-pipeline
       - enforce-cluster-policies
     runs-on: ubuntu-latest
     env:

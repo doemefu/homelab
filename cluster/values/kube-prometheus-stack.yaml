@@ -1029,6 +1029,51 @@ additionalPrometheusRulesMap:
                 matching contract versions (docs/100-web-analytics.md §6.2) and the data-service logs
                 (class only, never event contents).
 
+  # Health of the log pipeline itself (#120, docs/adr/0005-log-pipeline.md): metrics only, there is no alerting on log
+  # content. The rules stay silent while the pipeline is not deployed (42_logging.yml). Tests: tests/logging.test.yml.
+  homelab-logging:
+    groups:
+      - name: homelab-logging
+        rules:
+          # Every node logs something every few minutes (Longhorn, coroot-node-agent), and Fluent Bit counts a record
+          # only after the store has accepted it, so this covers a dead store as well as a stuck collector.
+          - alert: LogShippingStalled
+            expr: >-
+              sum by (node) (increase(fluentbit_output_proc_records_total{job="fluent-bit"}[30m])) == 0
+            for: 15m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "No logs from {{ $labels.node }} have reached VictoriaLogs for 30 minutes"
+              description: >-
+                Fluent Bit on {{ $labels.node }} is running but delivers nothing. All nodes at once: check the pod
+                victoria-logs-0. One node: check its Fluent Bit pod. Up to 100 MB per node is buffered meanwhile.
+                Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+          - alert: LogRecordsDropped
+            expr: >-
+              sum by (node) (increase(fluentbit_output_dropped_records_total{job="fluent-bit"}[1h])) > 0
+            for: 5m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "Fluent Bit on {{ $labels.node }} is dropping log records"
+              description: >-
+                The buffer limit on {{ $labels.node }} was reached or the store rejected records, so logs are lost.
+                Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+          - alert: LogStoreReadOnly
+            expr: max(vl_storage_is_read_only{job="victoria-logs"}) == 1
+            for: 10m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "VictoriaLogs has stopped accepting logs because its volume is nearly full"
+              description: >-
+                Less than 512 MiB is free on the volume although the 3 GiB cap should prevent that; most likely one
+                source logs far more than usual. Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+
 prometheus:
   prometheusSpec:
     # arm64-only is intentional, not a resource-sizing constraint:
@@ -1061,6 +1106,22 @@ prometheus:
 
 grafana:
   enabled: true
+  # The data PVC is ReadWriteOnce: with a rolling update, a new pod on another node waits forever for the volume that
+  # the old pod still holds.
+  deploymentStrategy:
+    type: Recreate
+  # VictoriaLogs data source (#120). Grafana downloads the pinned, signed plugin in the background, so a failed
+  # download does not stop Grafana. Re-check the version with every Grafana upgrade (#290). The store and its
+  # NetworkPolicy come from 42_logging.yml.
+  grafana.ini:
+    plugins:
+      preinstall: victoriametrics-logs-datasource@0.36.1
+  additionalDataSources:
+    - name: VictoriaLogs
+      uid: victorialogs
+      type: victoriametrics-logs-datasource
+      access: proxy
+      url: http://victoria-logs.monitoring.svc.cluster.local:9428
   # adminPassword: wird von 41_monitoring.yml injiziert (SOPS: grafana_admin_password)
   ingress:
     enabled: false  # Zugriff ausschliesslich via Cloudflare Tunnel

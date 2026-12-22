@@ -1,0 +1,57 @@
+---
+# VictoriaLogs (single node) Helm values: the log store of the log pipeline (#120, docs/adr/0005-log-pipeline.md)
+# Chart: victoria-logs-single 0.13.15, https://victoriametrics.github.io/helm-charts
+# Deployed by infra/playbooks/42_logging.yml. Runbook: DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+#
+# The HTTP API on :9428 has no authentication and serves ingest, query and metrics on one port. Access is limited by
+# cluster/monitoring/logging/networkpolicy.yaml. Never add a tunnel route or an ingress for it.
+server:
+  # Service and StatefulSet name; Fluent Bit, the Grafana data source and the alert rules (job label) depend on it.
+  fullnameOverride: victoria-logs
+
+  # Multi-arch index digest (linux/amd64 + linux/arm64) resolved from Docker Hub on 2026-12-22. Bump tag and digest
+  # together with the chart (CONTRIBUTING.md "Digest-Pinned Platform Images").
+  image:
+    repository: docker.io/victoriametrics/victoria-logs
+    tag: "v1.56.0@sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673"
+
+  # Two independent limits: whichever is reached first drops the oldest day.
+  retentionPeriod: 14d
+  retentionDiskSpaceUsage: 3GiB
+  extraArgs:
+    # Last resort below the cap: the store always keeps the last two days, whatever their size, and checks the cap only
+    # periodically. Under this much free space it stops accepting logs (read-only) instead of filling the volume;
+    # Fluent Bit then buffers, and LogStoreReadOnly fires.
+    storage.minFreeDiskSpaceBytes: 512MiB
+
+  persistentVolume:
+    size: 5Gi
+    storageClassName: longhorn-ssd  # cluster/monitoring/logging/storageclass.yaml
+    # Longhorn group `metrics`: nightly trim instead of the daily snapshots, which would keep deleted logs for another
+    # week (DEPLOYMENT.md "Excluded volumes: the metrics group (#101)").
+    extraLabels:
+      recurring-job.longhorn.io/source: enabled
+      recurring-job-group.longhorn.io/metrics: enabled
+
+  # The volume's replicas are on the SSD nodes, which are the amd64 nodes, so run there too.
+  nodeSelector:
+    kubernetes.io/arch: amd64
+
+  # Estimate for about 40 MB of raw logs per day; compare with the measured use after the first week.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  # Added to the chart defaults (non-root 1000, read-only root filesystem, no capabilities).
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+
+  serviceMonitor:
+    enabled: true
+    extraLabels:
+      release: kube-prometheus-stack  # matches the Prometheus serviceMonitorSelector

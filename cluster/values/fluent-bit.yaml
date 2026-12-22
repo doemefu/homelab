@@ -1,0 +1,189 @@
+---
+# Fluent Bit Helm values: the log collector of the log pipeline (#120, docs/adr/0005-log-pipeline.md)
+# Chart: fluent-bit 0.59.1, https://fluent.github.io/helm-charts
+# Deployed by infra/playbooks/42_logging.yml. Runbook: DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+# scripts/test-log-pipeline.py runs this configuration against the real images in CI.
+kind: DaemonSet
+
+# Multi-arch index digest (linux/amd64 + linux/arm64) resolved from Docker Hub on 2026-12-22. Bump tag and digest
+# together with the chart (CONTRIBUTING.md "Digest-Pinned Platform Images").
+image:
+  repository: docker.io/fluent/fluent-bit
+  tag: "5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa"
+
+testFramework:
+  enabled: false  # its test pod uses an unpinned image
+
+# No Kubernetes API access: namespace, pod and container come from the log file name, not from the kubernetes filter.
+rbac:
+  create: false
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+
+# Root is needed to read /var/log/pods (files are root:root 0640), but without any capability.
+securityContext:
+  runAsUser: 0
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+
+tolerations:
+  - operator: Exists
+
+env:
+  - name: NODE_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: spec.nodeName
+
+# Estimate; compare with the measured use after the first week.
+resources:
+  requests:
+    cpu: 10m
+    memory: 48Mi
+  limits:
+    cpu: 200m
+    memory: 192Mi
+
+# Only the container logs, not the rest of /var/log. /var/log/containers holds symlinks into /var/log/pods.
+daemonSetVolumes:
+  - name: logcontainers
+    hostPath:
+      path: /var/log/containers
+      type: Directory
+  - name: logpods
+    hostPath:
+      path: /var/log/pods
+      type: Directory
+  - name: state
+    hostPath:
+      path: /var/lib/homelab-fluent-bit
+      type: DirectoryOrCreate
+daemonSetVolumeMounts:
+  - name: logcontainers
+    mountPath: /var/log/containers
+    readOnly: true
+  - name: logpods
+    mountPath: /var/log/pods
+    readOnly: true
+  - name: state
+    mountPath: /var/lib/fluent-bit
+
+serviceMonitor:
+  enabled: true
+  interval: 60s
+  selector:
+    release: kube-prometheus-stack  # matches the Prometheus serviceMonitorSelector
+  relabelings:
+    - sourceLabels: [__meta_kubernetes_pod_node_name]
+      targetLabel: node
+
+config:
+  # A store outage must not hurt a node: at most 16 chunks (about 32 MB) in memory and 100 MB on disk
+  # (storage.total_limit_size below); beyond that the oldest chunk is dropped and LogRecordsDropped fires.
+  service: |
+    [SERVICE]
+        Daemon Off
+        Flush 5
+        Log_Level info
+        Parsers_File /fluent-bit/etc/conf/custom_parsers.conf
+        HTTP_Server On
+        HTTP_Listen 0.0.0.0
+        HTTP_Port 2020
+        Health_Check On
+        storage.path /var/lib/fluent-bit/storage
+        storage.sync normal
+        storage.max_chunks_up 16
+        storage.backlog.mem_limit 8M
+
+  # Path is an ALLOWLIST. Every container of the platform namespaces is collected, but in `apps` only the containers
+  # named here: a new app is not collected until its log content has been reviewed (DEPLOYMENT.md "Log pipeline").
+  # Exclude_Path: Fluent Bit's own log (feedback loop), and LiteLLM a second time in case the list above changes.
+  inputs: |
+    [INPUT]
+        Name tail
+        Tag kube.*
+        Path /var/log/containers/*_monitoring_*.log,/var/log/containers/*_platform_*.log,/var/log/containers/*_kube-system_*.log,/var/log/containers/*_flux-system_*.log,/var/log/containers/*_longhorn-system_*.log,/var/log/containers/*_apps_auth-service-*.log,/var/log/containers/*_apps_data-service-*.log,/var/log/containers/*_apps_device-service-*.log,/var/log/containers/*_apps_furchert-ch-*.log,/var/log/containers/*_apps_influxdb2-*.log,/var/log/containers/*_apps_postgresql-*.log,/var/log/containers/*_apps_postgres-exporter-*.log,/var/log/containers/*_apps_mosquitto-exporter-*.log
+        Exclude_Path /var/log/containers/*_monitoring_fluent-bit-*.log,/var/log/containers/litellm-*.log
+        Path_Key path
+        multiline.parser cri
+        DB /var/lib/fluent-bit/tail.db
+        DB.locking On
+        DB.compare_filename On
+        Read_from_Head On
+        Refresh_Interval 10
+        Rotate_Wait 30
+        Buffer_Chunk_Size 64k
+        Buffer_Max_Size 512k
+        Skip_Long_Lines On
+        storage.type filesystem
+
+  # Lines with client addresses, user names or request content are dropped before they leave the node.
+  # The tag is `kube.` plus the file path with dots, so Match selects a container by `_<namespace>_<container>-`.
+  filters: |
+    [FILTER]
+        Name grep
+        Match *_monitoring_grafana-*
+        Exclude log (remote_addr|uname)=
+
+    [FILTER]
+        Name grep
+        Match *_platform_cloudflared-*
+        Exclude log dest=[^ ]*\?
+
+    [FILTER]
+        Name grep
+        Match *_apps_postgresql-*
+        Exclude log (STATEMENT|DETAIL|CONTEXT|QUERY):
+        Exclude log ^\t
+
+    [FILTER]
+        Name grep
+        Match *_apps_device-service-*
+        Exclude log Control\scommand:
+
+    [FILTER]
+        Name grep
+        Match kube.*
+        Regex log \S
+
+    [FILTER]
+        Name parser
+        Match kube.*
+        Key_Name path
+        Parser container_path
+        Reserve_Data On
+
+    [FILTER]
+        Name record_modifier
+        Match kube.*
+        Record node ${NODE_NAME}
+        Remove_key _p
+        Remove_key time
+
+  # Retries never give up; the disk limit decides what is lost.
+  outputs: |
+    [OUTPUT]
+        Name http
+        Match kube.*
+        Host victoria-logs.monitoring.svc.cluster.local
+        Port 9428
+        URI /insert/jsonline?_stream_fields=node,namespace,pod,container,stream&_msg_field=log&_time_field=date
+        Format json_lines
+        json_date_format iso8601
+        Compress gzip
+        log_response_payload Off
+        Retry_Limit no_limits
+        storage.total_limit_size 100M
+
+  customParsers: |
+    [PARSER]
+        Name container_path
+        Format regex
+        Regex ^/var/log/containers/(?<pod>[^_]+)_(?<namespace>[^_]+)_(?<container>.+)-[0-9a-f]{64}\.log$
