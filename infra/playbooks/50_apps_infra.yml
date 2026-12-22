@@ -154,18 +154,9 @@
               pod-security.kubernetes.io/audit-version: v1.32
       delegate_to: localhost
 
-    - name: Prüfen dass sentry_dsn gesetzt ist
-      ansible.builtin.assert:
-        that:
-          - sentry_dsn is defined
-          - sentry_dsn | length > 0
-        fail_msg: >-
-          sentry_dsn ist nicht gesetzt.
-          Bitte in infra/inventory/group_vars/all.sops.yml eintragen
-          (Sentry → Project Settings → Client Keys → DSN).
-      delegate_to: localhost
-
     # --- Sentry ---
+    # Optional (#339): without sentry_dsn no Secret exists, and auth-service and device-service start
+    # without a DSN (their secretKeyRef is optional). A running pod keeps its value until it restarts.
     - name: Sentry DSN Secret anlegen
       kubernetes.core.k8s:
         kubeconfig: "{{ kubeconfig }}"
@@ -178,7 +169,19 @@
           type: Opaque
           stringData:
             dsn: "{{ sentry_dsn }}"
+      when: sentry_dsn | default('', true) | length > 0
       no_log: true
+      delegate_to: localhost
+
+    - name: Remove the Sentry DSN Secret when sentry_dsn is empty
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: absent
+        api_version: v1
+        kind: Secret
+        name: sentry-dsn
+        namespace: "{{ apps_namespace }}"
+      when: sentry_dsn | default('', true) | length == 0
       delegate_to: localhost
 
     # --- PostgreSQL ---
