@@ -1080,9 +1080,10 @@ grafana:
 alertmanager:
   alertmanagerSpec:
     # Two instances, never on the same node (#412): when one node dies or loses the pod network, the
-    # other instance still delivers. Prometheus sends every alert to both; they gossip on port 9094
-    # so that Discord gets one message. No volume: a new pod copies silences and the notification log
-    # from the other instance. DEPLOYMENT.md "Alertmanager: two instances".
+    # other instance can still deliver, as long as DNS and Prometheus work. Prometheus sends every
+    # alert to both; they gossip on port 9094 so that Discord gets one message. No volume: a new pod
+    # copies silences and the notification log from the other instance. DEPLOYMENT.md "Alertmanager:
+    # two instances".
     replicas: 2
     podAntiAffinity: hard
     resources:

@@ -1552,9 +1552,12 @@ curl -s 'http://localhost:9090/api/v1/query?query=alertmanager_cluster_members' 
 - **When one instance is unreachable,** `AlertmanagerClusterDown` (critical) can fire: one of two counts as
   "half or more". Look for the node problem first.
 - **An instance that is cut off** can send a duplicate or an early "resolved" to Discord.
+- **When a node dies,** its instance stays `Terminating` and is not recreated on the third node until the
+  node is back or the pod is deleted, so one instance is left. A drain does move it to the third node.
 - **With only one schedulable node,** the second instance stays `Pending`. That is intended.
 - **Rollout:** `41_monitoring.yml`. Helm does not wait for the operator to roll the pods, so run the checks
   above afterwards. The switch from one to two replaces the existing pod once, and its silences are lost.
+  Alerts that are already firing are probably posted to Discord once more.
 - **Rollback:** revert the PR and run `41_monitoring.yml` again.
 
 #### Prometheus Targets
@@ -5616,9 +5619,11 @@ ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_over
 | `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
 | `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
 
-**Known gap:** these alerts can stay silent. A second Alertmanager runs on another node, but Prometheus
-loses its volume when mba1 is affected, because its only replica is there (#407). Only an off-cluster
-heartbeat covers that (#299).
+**Known gap:** these alerts can stay silent. A second Alertmanager runs on another node, but two things
+exist only once: Prometheus' volume replica, which is on mba1 (#407), and the CoreDNS pod (check with
+`kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide`). If the node with CoreDNS loses the pod
+network but stays `Ready`, CoreDNS is not moved, and the other Alertmanager probably cannot resolve
+Discord. Only an off-cluster heartbeat covers these cases (#299).
 
 **Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
 `k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
