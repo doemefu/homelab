@@ -66,9 +66,12 @@ data:
       # off mistral-small onto the pinned flagship until a later Anthropic switch. Also
       # retires the last club-* `-latest` reference (G2). Budget raised 1.5 -> 10 for the
       # Drive-corpus classification seed (~3,724 docs); L8 red-team suites re-run after.
+      # 2026-12-22 (Dominic): mistral-large-2512 retires 2027-04-30 -> named successor Mistral Large 4.
+      # Always reasons; reasoning_effort stays UNSET (provider default high): LiteLLM v1.108.33 lists only none/high
+      # for this model and the provider rejects none.
       - model_name: club-classify
         litellm_params:
-          model: mistral/mistral-large-2512
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_API_KEY
           max_budget: 10
           budget_duration: 30d
@@ -78,7 +81,7 @@ data:
       # club-extract must not silently drift under a provider-managed alias.
       - model_name: club-extract
         litellm_params:
-          model: mistral/mistral-large-2512
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_API_KEY
           max_budget: 12
           budget_duration: 30d
@@ -93,7 +96,7 @@ data:
         litellm_params:
           model: mistral/mistral-ocr-4-1
           api_key: os.environ/MISTRAL_API_KEY
-          max_budget: 2
+          max_budget: 15  # 2026-12-22 (Dominic): one-time scan backlog, about 13 USD at most; back to 5 after 30 days
           budget_duration: 30d
 
       # M4 (2026-10-06, D-M4; club_assist worklog 20261006-001500-m4-model-routing-q4-18db), TEMPORARY budget raise (F3): one Evaluate-all is 60 rows
@@ -122,9 +125,10 @@ data:
       # D21 (2026-07-06): complex reasoning on Mistral 3.5 ("Vibe" — Mistral's most
       # capable model, Dominic's call) while Anthropic is parked. Pinned dated ID
       # mistral-medium-3-5 (= mistral-medium-latest today; 262k ctx, $1.5/$7.5 per M).
+      # 2026-12-22 (Dominic): mistral-medium-3-5 retires 2027-04-30 -> Mistral Large 4 (see club-classify), same key.
       - model_name: club-complex
         litellm_params:
-          model: mistral/mistral-medium-3-5
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_VIBE_API_KEY
           max_budget: 15
           budget_duration: 30d

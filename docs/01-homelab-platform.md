@@ -206,6 +206,7 @@ homelab/                         ← GitHub Repo Root
 │       ├─ 30_longhorn.yml       ← Longhorn Helm Chart + Default StorageClass
 │       ├─ 40_platform.yml       ← cert-manager, traefik, cloudflared
 │       ├─ 41_monitoring.yml     ← kube-prometheus-stack (Prometheus, Grafana, Alertmanager)
+│       ├─ 42_logging.yml        ← VictoriaLogs + Fluent Bit (pod logs)
 │       └─ 50_apps_infra.yml     ← PostgreSQL 17, InfluxDB 2, Mosquitto 2 (apps namespace)
 │
 ├─ cluster/                      ← Helm / Kubernetes

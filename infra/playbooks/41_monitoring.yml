@@ -324,6 +324,38 @@
                 app: data-service
       delegate_to: localhost
 
+    # device-service (homelab-device-service#68): Spring Boot actuator metrics on the Service port
+    # named `metrics` (8084), served without a token there and denied on the public port 8081. No alert
+    # rules of its own. A future NetworkPolicy for it (#127) must admit monitoring -> apps:8084.
+    - name: Device-service ServiceMonitor anlegen
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        definition:
+          apiVersion: monitoring.coreos.com/v1
+          kind: ServiceMonitor
+          metadata:
+            name: device-service
+            namespace: monitoring
+            labels:
+              release: kube-prometheus-stack
+          spec:
+            endpoints:
+              - port: metrics
+                path: /actuator/prometheus
+                interval: 30s
+            # Without PrometheusText1.0.0, as for data-service above (#418). Remove with #290.
+            scrapeProtocols:
+              - OpenMetricsText1.0.0
+              - OpenMetricsText0.0.1
+              - PrometheusText0.0.4
+            namespaceSelector:
+              matchNames:
+                - apps
+            selector:
+              matchLabels:
+                app: device-service
+      delegate_to: localhost
+
     # cert-manager (#284): controller metrics on the chart's Service port
     # `tcp-prometheus-servicemonitor` (9402) in `platform`, for the CertManager* rules in
     # cluster/values/kube-prometheus-stack.yaml (homelab-platform). Lives here rather than as the

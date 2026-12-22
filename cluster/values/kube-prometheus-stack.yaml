@@ -805,8 +805,8 @@ additionalPrometheusRulesMap:
 
   # Pod network of the MacBook nodes (#412). Metrics come from homelab-overlay-check (role
   # mac_tweaks) through the textfile collector, on mba1 and mba2 only. All warnings: an info alert
-  # would be suppressed by the InfoInhibitor. Alertmanager itself can sit on the affected node, so
-  # these alerts can fail to arrive (DEPLOYMENT.md "Pod network lost on a MacBook node", #299).
+  # would be suppressed by the InfoInhibitor. A second Alertmanager runs on another node, but these
+  # alerts can still fail to arrive (DEPLOYMENT.md "Pod network lost on a MacBook node", #299).
   homelab-overlay:
     groups:
       - name: homelab-overlay
@@ -850,19 +850,19 @@ additionalPrometheusRulesMap:
   # Web analytics (Epic #348, WA-5, #351; docs/100-web-analytics.md §7.9). Metrics come from
   # data-service (job data-service, ServiceMonitor monitoring/data-service). The collect path is dark
   # until WA-6, so before go-live there is no traffic and none of these rules can fire.
-  # WebAnalyticsIngestSilent (WA-6, #352) is gated by the latch recording rule below and watches the
-  # accepted counter through it. The gauge rules (IngestCapped, TableLarge, #351
+  # WebAnalyticsIngestSilent (WA-6, #352, #450) reads the gauge of the last stored event;
+  # WebAnalyticsLastEventMissing reports when that gauge is absent or NaN. The gauge rules (IngestCapped, TableLarge, #351
   # part 2) read the gauges exported by data-service WA-5 (#56). max() across pods: a rollout briefly
   # runs two pods, and the gauges are per pod.
   # severity info: routed like everything else, but the chart's InfoInhibitor suppresses info alerts in
   # Discord unless a warning fires in the same namespace (InfoInhibitor joins on the namespace label).
-  # It stays visible in Prometheus/Alertmanager. All six alerts carry the static label
+  # It stays visible in Prometheus/Alertmanager. All seven alerts carry the static label
   # namespace: apps, the namespace of the source series (data-service): sum() drops the label from the
   # aggregated alerts, and without it a namespace-less warning could release the info alert. With it,
-  # Spike, SecondLineRejects, IngestCapped and TableLarge (warnings) release RejectRatioHigh and
+  # Spike, SecondLineRejects, IngestCapped, TableLarge and LastEventMissing (warnings) release RejectRatioHigh and
   # IngestSilent (info) without releasing the other info alerts of monitoring. NetmonNewExternalDestination sets namespace: monitoring;
   # NetmonSeriesTruncated has no static label. Trade-off: any warning in namespace apps releases
-  # RejectRatioHigh and IngestSilent, and the four warnings release the other info alerts with namespace apps.
+  # RejectRatioHigh and IngestSilent, and the five warnings release the other info alerts with namespace apps.
   homelab-webanalytics:
     groups:
       - name: homelab-webanalytics
@@ -871,17 +871,7 @@ additionalPrometheusRulesMap:
           # survives a gap in the raw counters. sum() drops the labels of every scrape target.
           - record: webanalytics:accepted:increase1h
             expr: sum(increase(webanalytics_events_accepted_total[1h]))
-          # Latch: the Unix time of the last hour in which analytics events were accepted (the previous
-          # value is carried forward for up to one day between evaluations, so it persists as long as
-          # Prometheus keeps evaluating). The series does not exist while the feature is dark, which keeps
-          # WebAnalyticsIngestSilent inert until the first events (go-live checklist). A Prometheus outage
-          # longer than one day loses the latch; it is rebuilt by the next accepted event.
-          - record: webanalytics:accepted:last_seen_timestamp
-            expr: >-
-              vector(time()) and on() (webanalytics:accepted:increase1h > 0)
-              or
-              last_over_time(webanalytics:accepted:last_seen_timestamp[1d])
-          # Second latch: the average accepted events per day of the 7 days up to the last busy hour, frozen
+          # Latch: the average accepted events per day of the 7 days up to the last busy hour, frozen
           # while no events arrive (recorded only in hours with events, carried forward otherwise). The fast
           # path of WebAnalyticsIngestSilent reads this frozen baseline, because a live 7-day average shrinks
           # during the silence and would end the alert after a few days.
@@ -970,23 +960,25 @@ additionalPrometheusRulesMap:
                 (WA-5): alerts, Cloudflare rules and owner checks", homelab-data-service#57), and the
                 data-service runbooks (purge a poisoned day).
           # Silent ingest after go-live (info; Alertmanager/Prometheus only because of the InfoInhibitor,
-          # unless a warning fires in namespace apps): no analytics event was accepted for 7 days, or for
+          # unless a warning fires in namespace apps): no analytics event was stored for 30 days, or for
           # 24 hours when the week before the silence averaged at least 50 accepted events per day (frozen
-          # baseline; exactly 50 per day never counts as busy and below 50 the 7 day rule applies; the site is
-          # normally busy enough that a quiet day is an outage). The latch lags the last event by up to one
-          # hour (the hourly increase), so the thresholds count from about the last event plus one hour. It
-          # keeps firing until events return. Both
+          # baseline; exactly 50 per day never counts as busy). 30 days is the owner's decision of 2026-12-22
+          # (#450): traffic is low, and quiet periods of 25 days ended by themselves. The time comes from
+          # data-service's gauge of the last stored event, which is read from the database at startup, so a
+          # restart or a scrape gap does not make it stale; max() because a rollout briefly runs two pods.
+          # Without a value (absent or NaN) the alert cannot fire: NetmonDataServiceDown reports a failed or
+          # missing scrape, WebAnalyticsLastEventMissing a scrape without a value. It keeps firing until events return. Both
           # deployments must be available at evaluation time (kube-state-metrics), a per-moment check: an
           # outage that already ended does not suppress the alert, a running outage does. Enquiries are not
-          # counted (the latch reads the accepted counter only). Planned stops (kill switch, caps 0) make
+          # counted (they are not stored as events). Planned stops (kill switch, caps 0) make
           # it fire after the same delay: silence it for the duration.
           - alert: WebAnalyticsIngestSilent
             expr: >-
               (
-                time() - webanalytics:accepted:last_seen_timestamp > 7 * 86400
+                time() - max(webanalytics_last_event_timestamp_seconds) > 30 * 86400
                 or
                 (
-                  time() - webanalytics:accepted:last_seen_timestamp > 86400
+                  time() - max(webanalytics_last_event_timestamp_seconds) > 86400
                   and on()
                   webanalytics:accepted:baseline_per_day >= 50
                 )
@@ -1000,16 +992,42 @@ additionalPrometheusRulesMap:
               severity: info
               namespace: apps
             annotations:
-              summary: "No web analytics events were accepted for 7 days (24 hours after a busy week)"
+              summary: "No web analytics events were accepted for 30 days (24 hours after a busy week)"
               description: >-
                 data-service has accepted no analytics event (last event {{ $value | humanizeDuration }} ago)
-                for 7 days, or for 24 hours after a week that averaged at least 50 events per day, although
+                for 30 days, or for 24 hours after a week that averaged at least 50 events per day, although
                 data-service and furchert-ch are up. Check
                 the furchert-ch collect route and the ANALYTICS_* flags, the tracker (consent bar and
                 bundle), the forward queue and token, and data-service (GET /api/webanalytics/status,
                 caps, rejects). Enquiries do not count. A planned stop (kill switch, caps 0) also fires it:
                 silence it for the duration. Spec: docs/100-web-analytics.md §7.9; first checks in
                 DEPLOYMENT.md "Web analytics (WA-5): alerts, Cloudflare rules and owner checks".
+          # The gauge behind WebAnalyticsIngestSilent has no value although data-service is scraped (#450). Two
+          # cases: absent (a data-service version without the gauge) and NaN (gauge != gauge is true only for
+          # NaN), which data-service exports while it knows no stored event, also when the read at startup and
+          # its retry after 5 minutes failed. max() ignores a NaN pod next to one with a value (rollout). The
+          # up clause leaves a failed or missing scrape to NetmonDataServiceDown.
+          - alert: WebAnalyticsLastEventMissing
+            expr: >-
+              (
+                absent(webanalytics_last_event_timestamp_seconds)
+                or
+                max(webanalytics_last_event_timestamp_seconds) != max(webanalytics_last_event_timestamp_seconds)
+              )
+              and on()
+              max(up{job="data-service"}) == 1
+            for: 1h
+            labels:
+              severity: warning
+              namespace: apps
+            annotations:
+              summary: "The web analytics last-event metric has no value"
+              description: >-
+                Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent
+                or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service
+                version exports the gauge, its log for a failed read at startup, and whether
+                webanalytics.events holds any event. DEPLOYMENT.md "Web analytics (WA-5): alerts, Cloudflare
+                rules and owner checks".
           # Anything rejected by the second line is a contract mismatch or an attack that got past
           # furchert-ch's validation, except the by-design reasons erased and visitor_cap. The counters
           # are exported with 0 from startup, so the first reject shows as an increase; a restart
@@ -1028,6 +1046,51 @@ additionalPrometheusRulesMap:
                 furchert-ch validates every event first. Check that furchert-ch and data-service run
                 matching contract versions (docs/100-web-analytics.md §6.2) and the data-service logs
                 (class only, never event contents).
+
+  # Health of the log pipeline itself (#120, docs/adr/0005-log-pipeline.md): metrics only, there is no alerting on log
+  # content. The rules stay silent while the pipeline is not deployed (42_logging.yml). Tests: tests/logging.test.yml.
+  homelab-logging:
+    groups:
+      - name: homelab-logging
+        rules:
+          # Every node logs something every few minutes (Longhorn, coroot-node-agent), and Fluent Bit counts a record
+          # only after the store has accepted it, so this covers a dead store as well as a stuck collector.
+          - alert: LogShippingStalled
+            expr: >-
+              sum by (node) (increase(fluentbit_output_proc_records_total{job="fluent-bit"}[30m])) == 0
+            for: 15m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "No logs from {{ $labels.node }} have reached VictoriaLogs for 30 minutes"
+              description: >-
+                Fluent Bit on {{ $labels.node }} is running but delivers nothing. All nodes at once: check the pod
+                victoria-logs-0. One node: check its Fluent Bit pod. Up to 100 MB per node is buffered meanwhile.
+                Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+          - alert: LogRecordsDropped
+            expr: >-
+              sum by (node) (increase(fluentbit_output_dropped_records_total{job="fluent-bit"}[1h])) > 0
+            for: 5m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "Fluent Bit on {{ $labels.node }} is dropping log records"
+              description: >-
+                The buffer limit on {{ $labels.node }} was reached or the store rejected records, so logs are lost.
+                Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+          - alert: LogStoreReadOnly
+            expr: max(vl_storage_is_read_only{job="victoria-logs"}) == 1
+            for: 10m
+            labels:
+              severity: warning
+              namespace: monitoring
+            annotations:
+              summary: "VictoriaLogs has stopped accepting logs because its volume is nearly full"
+              description: >-
+                Less than 512 MiB is free on the volume although the 3 GiB cap should prevent that; most likely one
+                source logs far more than usual. Runbook in DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
 
 prometheus:
   prometheusSpec:
@@ -1061,6 +1124,22 @@ prometheus:
 
 grafana:
   enabled: true
+  # The data PVC is ReadWriteOnce: with a rolling update, a new pod on another node waits forever for the volume that
+  # the old pod still holds.
+  deploymentStrategy:
+    type: Recreate
+  # VictoriaLogs data source (#120). Grafana downloads the pinned, signed plugin in the background, so a failed
+  # download does not stop Grafana. Re-check the version with every Grafana upgrade (#290). The store and its
+  # NetworkPolicy come from 42_logging.yml.
+  grafana.ini:
+    plugins:
+      preinstall: victoriametrics-logs-datasource@0.36.1
+  additionalDataSources:
+    - name: VictoriaLogs
+      uid: victorialogs
+      type: victoriametrics-logs-datasource
+      access: proxy
+      url: http://victoria-logs.monitoring.svc.cluster.local:9428
   # adminPassword: wird von 41_monitoring.yml injiziert (SOPS: grafana_admin_password)
   ingress:
     enabled: false  # Zugriff ausschliesslich via Cloudflare Tunnel
@@ -1079,6 +1158,13 @@ grafana:
 
 alertmanager:
   alertmanagerSpec:
+    # Two instances, never on the same node (#412): when one node dies or loses the pod network, the
+    # other instance can still deliver, as long as DNS and Prometheus work. Prometheus sends every
+    # alert to both; they gossip on port 9094 so that Discord gets one message. No volume: a new pod
+    # copies silences and the notification log from the other instance. DEPLOYMENT.md "Alertmanager:
+    # two instances".
+    replicas: 2
+    podAntiAffinity: hard
     resources:
       requests:
         cpu: 10m

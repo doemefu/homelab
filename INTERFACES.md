@@ -28,7 +28,7 @@ This document defines all **integration interfaces** this infrastructure platfor
 |-----------|-------|---------------------|------------|
 | `platform` | Ansible | cert-manager, cloudflared, Traefik | Any app workloads |
 | `longhorn-system` | Helm (k3s) | Longhorn components only | Any non-Longhorn workloads |
-| `monitoring` | Ansible/Helm | Prometheus, Grafana, Alertmanager, **ServiceMonitors for all namespaces**, coroot-node-agent (approved privileged + hostPID DaemonSet, NM-2) | App workloads, non-observability resources, other privileged workloads without approval |
+| `monitoring` | Ansible/Helm | Prometheus, Grafana, Alertmanager, **ServiceMonitors for all namespaces**, coroot-node-agent (approved privileged + hostPID DaemonSet, NM-2), VictoriaLogs and Fluent Bit (root DaemonSet with hostPath, not privileged, #120) | App workloads, non-observability resources, other privileged workloads without approval |
 | `apps` | Mixed | Application workloads, shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM) | Cluster-admin ServiceAccounts, workloads without resource limits |
 | `flux-system` | Flux CD | Flux controllers only | Any application workloads |
 
@@ -369,6 +369,15 @@ From `40_platform.yml` (platform):
 
 **Source of Truth**: `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml`
 
+### SSD only: longhorn-ssd
+
+- **Default**: No — must be explicitly specified
+- **Use Case**: steady writes that must stay off raspi5's SD card. Two replicas, on the Longhorn nodes tagged `ssd` (mba1, mba2)
+- **Limit**: with one of the two nodes down, the volume stays degraded until the node is back
+- **Used by**: VictoriaLogs (#120)
+
+**Source of Truth**: `cluster/monitoring/logging/storageclass.yaml`, node tag in `infra/playbooks/42_logging.yml`
+
 ### Fallback: local-path
 
 - **Default**: No — must be explicitly specified
@@ -480,6 +489,12 @@ To integrate your app with Prometheus monitoring:
 | mosquitto-exporter | MQTT broker metrics | 9234 | `apps` | Separate Deployment in `50_apps_infra.yml` |
 | coroot-node-agent | eBPF per-container TCP egress/east-west metrics | 80 (pod) | `monitoring` | DaemonSet in `cluster/monitoring/coroot-node-agent/`, applied by `41_monitoring.yml`; runs only on nodes in the spike gate (`coroot_node_agent_nodes`) |
 
+**Pod logs (#120).** Fluent Bit ships container logs to VictoriaLogs (`victoria-logs.monitoring.svc:9428`, 14 days, read
+through Grafana only; apps never read from it, ADR 0002). Record fields: `node`, `namespace`, `pod`, `container`, `stream`,
+`_msg`, `_time`. The logs of a container in `apps` are collected only if it is named in `cluster/values/fluent-bit.yaml`.
+**Contract for the collected apps:** no client addresses, user names, tokens or request content in stdout or stderr. See
+DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)".
+
 **coroot-node-agent metrics contract** (NM-2, `docs/060-network-monitoring.md` §6.2). The ServiceMonitor keeps only these
 series and adds a `node` label (from the pod's node); everything else the agent exposes is dropped at scrape time:
 
@@ -501,10 +516,12 @@ data-service's egress collector (`docs/060` §4.6). Alerts: `NetmonNewExternalDe
 | Target | ServiceMonitor | Port / path | Alert rules | Source |
 |--------|----------------|-------------|-------------|--------|
 | mcp-hub (`apps`) | `monitoring/mcp-hub` (job `mcp-hub`) | `internal` (8084) `/metrics`, 30 s, no auth; never the public port 8083 | `homelab-mcp-hub` group: `McpHubAccountAuthExpired` (30 min), `McpHubDown` (10 min); families and label enums in `docs/080-mcp-hub.md` §9.7 | ServiceMonitor in `41_monitoring.yml`; rules in `additionalPrometheusRulesMap.homelab-mcp-hub` (#178) |
+| Log pipeline (`monitoring`) | `monitoring/victoria-logs` (job `victoria-logs`), `monitoring/fluent-bit` (job `fluent-bit`, adds `node`) | `http` (9428) `/metrics`, 30 s; `http` (2020) `/api/v2/metrics/prometheus`, 60 s | `homelab-logging` group: `LogShippingStalled`, `LogRecordsDropped`, `LogStoreReadOnly` | Helm values, applied by `42_logging.yml`; rules in `additionalPrometheusRulesMap.homelab-logging` (#120) |
 | cert-manager controller (`platform`) | `monitoring/cert-manager` (job `cert-manager`, `honorLabels`) | `tcp-prometheus-servicemonitor` (9402) `/metrics`, 60 s | `homelab-platform` group: `CertManagerCertificateExpiringSoon` (< 14 d), `CertManagerCertificateNotReady`, `CertManagerDown` | ServiceMonitor in `41_monitoring.yml`; rules in `additionalPrometheusRulesMap.homelab-platform` (#284) |
 | Flux objects (`flux-system`) | none: kube-state-metrics custom-resource-state (`kube-state-metrics.customResourceState`) | `gotk_resource_info{namespace, name, customresource_kind, ready, suspended}`, one series per Kustomization, GitRepository, OCIRepository, HelmRepository, HelmRelease, ImageRepository, ImagePolicy, ImageUpdateAutomation | `FluxReconciliationFailed`, `FluxResourceMetricsMissing` | `cluster/values/kube-prometheus-stack.yaml` (#284) |
 | Workloads in `apps`, `platform`, `flux-system` | none: kube-state-metrics | `kube_deployment_*`, `kube_statefulset_*` | `WorkloadUnavailable` (0 available/ready while spec > 0, 5 min), `WorkloadMissing` (named Deployments/StatefulSets absent, 15 min), `WorkloadScaledToZero` (spec 0 for 1 h; deliberate zeros such as kill switch L3 fire it, #362). **Contract:** the names in `WorkloadMissing` (auth-service, device-service, furchert-ch, data-service, mcp-hub, litellm, n8n, open-webui, mosquitto, cloudflared-cloudflare-tunnel-remote, postgresql, influxdb2, and the Flux controllers source-, kustomize-, helm-, notification-, image-reflector- and image-automation-controller in `flux-system`) must follow a rename in the owning repo, playbook or Flux bundle | `additionalPrometheusRulesMap.homelab-platform` (#284) |
 | PersistentVolumeClaims (all namespaces) | none: kube-state-metrics | `kube_persistentvolumeclaim_resource_requests_storage_bytes`, `kube_persistentvolumeclaim_info` (`volumename`), `kube_persistentvolume_capacity_bytes`, `kube_persistentvolumeclaim_status_condition` (label `condition`, experimental in KSM v2.14) | `PersistentVolumeClaimResizeStuck` (request above the bound PV capacity or a resize condition, 15 min) | `additionalPrometheusRulesMap.homelab-platform` (#362) |
+| device-service (`apps`) | `monitoring/device-service` (job `device-service`) | `metrics` (8084) `/actuator/prometheus`, 30 s, no auth; never the public port 8081 | none of its own; the chart's `TargetDown` covers a failed scrape. Custom metrics: `device_mqtt_connected`, `device_influx_write_failures_total` | ServiceMonitor in `41_monitoring.yml` (homelab-device-service#68) |
 | data-service (`apps`) | `monitoring/data-service` (job `data-service`) | `http` (8082) `/actuator/prometheus`, 30 s, no auth | `homelab-netmon` group (and, for web analytics, the `homelab-webanalytics` group: `WebAnalyticsIngestSpike`, `WebAnalyticsRejectRatioHigh`, `WebAnalyticsSecondLineRejects`; docs/100-web-analytics.md §7.9): `NetmonCollectorStale` (per collector on `netmon_collector_last_success_timestamp_seconds{collector}`; thresholds 26h daily / 3h hourly / 90m lan+reputation / 15m all others; NaN = never succeeded once the pod is older than the threshold), `NetmonDataServiceDown` (`up == 0` or absent, 10 min) | ServiceMonitor in `41_monitoring.yml`; rules in `cluster/values/kube-prometheus-stack.yaml` `additionalPrometheusRulesMap.homelab-netmon` (NM-1 only; NM-3 uses `homelab-netmon-node` (PR #132), NM-2 uses `homelab-netmon-egress` (PR #133), backups use `homelab-backups` (PR #109)) — `docs/060-network-monitoring.md` §4.1, §7.1 |
 
 **node-exporter textfile collector (#92)**

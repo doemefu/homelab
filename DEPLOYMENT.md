@@ -71,8 +71,9 @@ ansible-playbook infra/playbooks/30_longhorn.yml
 # 4) Platform: cert-manager, Cloudflare Tunnel, Traefik
 ansible-playbook infra/playbooks/40_platform.yml
 
-# 5) Monitoring: kube-prometheus-stack
+# 5) Monitoring: kube-prometheus-stack, then the log pipeline
 ansible-playbook infra/playbooks/41_monitoring.yml
+ansible-playbook infra/playbooks/42_logging.yml
 
 # 6) Shared app infrastructure: PostgreSQL 17, InfluxDB 2, Mosquitto 2
 ansible-playbook infra/playbooks/50_apps_infra.yml
@@ -133,7 +134,7 @@ kubectl get ns
 | `kube-system` | traefik, coredns, metrics-server, svclb-* | Running |
 | `platform` | cert-manager (3x), cloudflared (2x, on different nodes) | Running |
 | `longhorn-system` | longhorn-manager (2x), longhorn-ui (2x), csi-*, engine-image, instance-manager | Running |
-| `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)") | Running |
+| `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)"), victoria-logs-0, fluent-bit-* (one per node) | Running |
 | `apps` | postgresql-0, influxdb2-0, mosquitto-*, auth-service-*, device-service-*, furchert-ch-*, data-service-*, mcp-hub-*, n8n-*, litellm-*, open-webui-* | Running |
 | `flux-system` | source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller | Running |
 
@@ -678,7 +679,8 @@ The Prometheus TSDB PVC
 namespace `monitoring`, 20 Gi, retention 14 d) is excluded from `daily-snapshot`: its TSDB
 rewrites blocks constantly, so the snapshot chain reached 46 G (7 snapshots = 40.7 G) and filled
 raspi4's 58 G SD card (raspi4 left the cluster on 2026-12-12), causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
-snapshot protection needed.
+snapshot protection needed. The VictoriaLogs volume (`server-volume-victoria-logs-0`) is in the same group, labelled
+through its Helm values: snapshots would keep logs for longer than their 14 days.
 
 - **Mechanism:** `infra/playbooks/41_monitoring.yml` labels the PVC
   `recurring-job.longhorn.io/source=enabled` and `recurring-job-group.longhorn.io/metrics=enabled`.
@@ -861,6 +863,7 @@ all volumes `healthy` (`kc -n longhorn-system get volumes.longhorn.io`).
 | postgresql (every DB client restarts; see "Growing the PostgreSQL volume", P7m) | `apps` / `sts/postgresql` | `app=postgresql` | `data-postgresql-0` | playbook 50 |
 | grafana | `monitoring` / `deploy/kube-prometheus-stack-grafana` | `app.kubernetes.io/name=grafana` | `kube-prometheus-stack-grafana` | Helm via playbook 41 |
 | prometheus: scale the Prometheus object, not the StatefulSet (the operator reverts a direct scale): `kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'` instead of the scale lines, later `1` | `monitoring` / `sts/prometheus-kube-prometheus-stack-prometheus` (status only) | `prometheus=kube-prometheus-stack-prometheus` | `prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0` | operator, playbook 41 |
+| victoria-logs | `monitoring` / `sts/victoria-logs` | `app.kubernetes.io/instance=victoria-logs` | `server-volume-victoria-logs-0` | Helm via playbook 42 |
 | a Flux-managed app with a PVC (none today) | – | – | – | Flux (10 min): `flux suspend kustomization apps` first, `flux resume kustomization apps` after |
 
 ```bash
@@ -1535,6 +1538,32 @@ kubectl -n monitoring port-forward svc/kube-prometheus-stack-alertmanager 9093:9
 # Open: http://localhost:9093
 ```
 
+#### Alertmanager: two instances (#412)
+
+Two instances run on two different nodes (`replicas: 2`, `podAntiAffinity: hard`), so losing one node
+leaves one Alertmanager. Prometheus itself still runs once (#407, #299). It sends every alert to both
+instances; they agree over port 9094 (TCP and UDP) who notifies, and a silence set on one is copied to
+the other.
+
+```bash
+kubectl -n monitoring get pods -l app.kubernetes.io/name=alertmanager -o wide   # two pods, 2/2, different nodes
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
+curl -s http://localhost:9090/api/v1/alertmanagers | jq '.data.activeAlertmanagers | length'   # 2
+curl -s 'http://localhost:9090/api/v1/query?query=alertmanager_cluster_members' | jq -r '.data.result[].value[1]'   # 2 and 2
+```
+
+- **No volume.** Silences are lost when both pods are replaced at the same time.
+- **When one instance is unreachable,** `AlertmanagerClusterDown` (critical) can fire: one of two counts as
+  "half or more". Look for the node problem first.
+- **An instance that is cut off** can send a duplicate or an early "resolved" to Discord.
+- **When a node dies,** its instance stays `Terminating` and is not recreated on the third node until the
+  node is back or the pod is deleted, so one instance is left. A drain does move it to the third node.
+- **With only one schedulable node,** the second instance stays `Pending`. That is intended.
+- **Rollout:** `41_monitoring.yml`. Helm does not wait for the operator to roll the pods, so run the checks
+  above afterwards. The switch from one to two replaces the existing pod once, and its silences are lost.
+  Alerts that are already firing are probably posted to Discord once more.
+- **Rollback:** revert the PR and run `41_monitoring.yml` again.
+
 #### Prometheus Targets
 
 ```bash
@@ -1548,6 +1577,7 @@ Expected UP targets:
 - `serviceMonitor/monitoring/influxdb2` → apps
 - `serviceMonitor/monitoring/mosquitto` → apps
 - `serviceMonitor/monitoring/data-service` → apps (job `data-service`, `/actuator/prometheus` — see "data-service NM-1: Cloudflare keys, scrape and alerts")
+- `serviceMonitor/monitoring/device-service` → apps (job `device-service`, Service port `metrics` 8084, `/actuator/prometheus`; HTTP 500 or 406 on the target: check `scrapeProtocols`, see `NetmonDataServiceDown`)
 - `serviceMonitor/monitoring/cert-manager` → platform (job `cert-manager`, port 9402 — see "Platform alerting (#284)")
 - `serviceMonitor/monitoring/mcp-hub` → apps (job `mcp-hub`, Service port `internal` 8084, `/metrics` — see "mcp-hub alerts (#178)")
 - `serviceMonitor/monitoring/coroot-node-agent` → monitoring (one target per gated node; none while the gate is closed)
@@ -1881,6 +1911,144 @@ scraped by the ServiceMonitor `monitoring/mcp-hub` (`41_monitoring.yml`; Service
 - **Rollback:** `helm -n monitoring rollback kube-prometheus-stack <revision before the change>`,
   `kubectl -n monitoring delete servicemonitor mcp-hub` (Ansible-applied), revert the PR. Do this
   **before** rolling the hub back below hub#90, or the 404 on `/metrics` fires `McpHubDown`.
+
+### Log pipeline (VictoriaLogs + Fluent Bit)
+
+Pod logs of the platform and of the reviewed apps, searchable in Grafana for 14 days (#120, decision record
+`docs/adr/0005-log-pipeline.md`). Phase 1 has no node journald, no access logs with client addresses and no alerting on
+log content. Logs are expendable: there is no backup.
+
+| Piece | Where |
+|-------|-------|
+| Store: VictoriaLogs, StatefulSet `victoria-logs`, port 9428, 5 Gi volume | `cluster/values/victoria-logs-single.yaml`, Helm release `victoria-logs` from `42_logging.yml` |
+| Collector: Fluent Bit, DaemonSet `fluent-bit` on every node | `cluster/values/fluent-bit.yaml`, Helm release `fluent-bit` from `42_logging.yml` |
+| StorageClass `longhorn-ssd`, NetworkPolicies | `cluster/monitoring/logging/`, applied by `42_logging.yml` |
+| Longhorn node tag `ssd` on mba1 and mba2 | `42_logging.yml` (`logging_ssd_nodes`) |
+| Grafana data source `VictoriaLogs` with its plugin, alert rules `homelab-logging` | `cluster/values/kube-prometheus-stack.yaml`, applied by `41_monitoring.yml` |
+
+#### Rollout
+
+`42_logging.yml` first, then `41_monitoring.yml` (Grafana restarts once). Off-LAN: use the prefix and the
+`-e kubeconfig=` option from "Off-LAN kubectl / Ansible Access".
+
+```bash
+ansible-playbook infra/playbooks/42_logging.yml --check --diff   # first run: 2 nodes, 3 objects and 2 releases would change
+ansible-playbook infra/playbooks/42_logging.yml
+ansible-playbook infra/playbooks/41_monitoring.yml --check --diff
+ansible-playbook infra/playbooks/41_monitoring.yml
+```
+
+Verify:
+
+```bash
+kubectl -n monitoring get pods -o wide -l 'app.kubernetes.io/instance in (victoria-logs, fluent-bit)'   # 1 store pod on mba1 or mba2, 1 collector per node
+VOL=$(kubectl -n monitoring get pvc server-volume-victoria-logs-0 -o jsonpath='{.spec.volumeName}')
+kubectl -n longhorn-system get replicas.longhorn.io -l longhornvolume="$VOL" -o custom-columns=NODE:.spec.nodeID,STATE:.status.currentState   # mba1 and mba2, never raspi5
+kubectl -n longhorn-system get volumes.longhorn.io "$VOL" --show-labels   # the metrics group, not the default group
+```
+
+Prometheus → Targets shows `victoria-logs` and three `fluent-bit` targets UP. In Grafana → Explore → `VictoriaLogs`, the
+query `_time:15m | stats by (node) count()` returns all three nodes. If the data source is missing its plugin, Grafana
+could not download it at start; restart the Grafana pod. After a week, compare memory and disk use with the values files.
+
+#### Queries (LogsQL)
+
+Grafana → Explore → data source `VictoriaLogs`. Every record has `node`, `namespace`, `pod`, `container`, `stream`
+(`stdout` or `stderr`) and the message.
+
+```
+{namespace="apps", container="device-service"} error
+{namespace="flux-system"} (error or failed)
+{node="raspi5", namespace="longhorn-system"} -info
+{namespace="apps", container="postgresql"} "ERROR:"
+* | stats by (namespace, container) count() lines, sum_len(_msg) bytes | sort by (bytes desc) | limit 10
+```
+
+Without Grafana: `kubectl -n monitoring port-forward pod/victoria-logs-0 9428:9428`, then http://localhost:9428/select/vmui.
+
+#### What is collected
+
+- **Everything in `monitoring`, `platform`, `kube-system`, `flux-system` and `longhorn-system`,** except Fluent Bit's own log.
+- **In `apps` only the containers named in the `Path` list** of `cluster/values/fluent-bit.yaml`. A new app is not
+  collected until someone adds it.
+- **Left out on purpose:** LiteLLM (may contain request content), Open WebUI and mosquitto (client addresses; phase 2).
+- **Left out for now:**
+  - club-mcp: reviewed, ready to be added (`/var/log/containers/*_apps_club-mcp-*.log`).
+  - mcp-hub: its request lines carry `sub`, `client_id` and `jti`. Remove these fields first, in the app or with a
+    filter, then add it.
+  - n8n: not planned. Its log is free text and can quote workflow content.
+- **Dropped lines:** Grafana lines with `remote_addr=` or `uname=`, cloudflared lines whose URL has a query string, and
+  device-service control payloads. From PostgreSQL only lines that start with a timestamp and `LOG`, `WARNING`, `ERROR`,
+  `FATAL`, `PANIC` or `HINT` are kept, so statement, detail and context lines are dropped. A change of
+  `log_line_prefix` needs a matching change of that rule, otherwise nothing from PostgreSQL arrives.
+
+**Before adding a container,** check that its log has no client addresses, user names, tokens or request content, at the
+log level in use. Add it to `Path`, add drop rules if needed, and extend the cases in `scripts/test-log-pipeline.py`
+(CI job `Test Log Pipeline`). Raising the log level of a collected app needs the same check. Stored records cannot be
+removed one by one here (the delete API is off): if something sensitive was logged, fix the source and remove the
+volume (see "Removal").
+
+#### Retention and limits
+
+| Limit | Value | Effect |
+|---|---|---|
+| Time | 14 days | Older days are dropped |
+| Disk use | 3 GiB | The oldest days are dropped, but at least the last two are always kept |
+| Free space | 512 MiB | The store stops accepting logs; `LogStoreReadOnly` fires |
+| Buffer per node | 100 MB on disk (`/var/lib/homelab-fluent-bit`), about 32 MB in memory | The oldest records are dropped; `LogRecordsDropped` fires |
+
+The buffer files are used in normal operation too: every chunk is written to a file and deleted after delivery. During an
+outage the 100 MB last for about half a day to a day on the busiest node (estimate), because each file takes at least
+4 KiB. The folder is not in the restic backup on raspi5, which saves only the paths in `storage_backup_paths`
+(`infra/inventory/group_vars/k3s_server.yml`); do not add it there, or logs would be kept for longer than 14 days.
+
+The store also skips single records of 256 KiB or more. `LogRecordsDropped` does not see these; the store counts them in
+`vl_too_long_lines_skipped_total`.
+
+The volume has two replicas, on mba1 and mba2 only. While one of them is down the volume stays degraded, because
+raspi5's SD card is never used. The pod runs on either Mac.
+
+#### Alerts
+
+- **`LogShippingStalled`** (30 min without a delivered record, then 15 min): all nodes at once means the store; look at
+  `kubectl -n monitoring describe pod victoria-logs-0` and the Longhorn volume. One node means its Fluent Bit pod; look at
+  `kubectl -n monitoring logs <pod>` and delete the pod to restart it.
+- **`LogRecordsDropped`**: the store was away for longer than the buffer lasts, or one source floods. Run the last query
+  above to find the largest source.
+- **`LogStoreReadOnly`**: also a flood. Lower `retentionDiskSpaceUsage`, or drop the source in `fluent-bit.yaml`; run 42.
+
+#### Access
+
+VictoriaLogs has no authentication and no public route. The NetworkPolicy admits only the pods of Fluent Bit, Grafana and
+Prometheus. Two limits: one port serves writes, reads and metrics, so the policy cannot separate these; and Kubernetes
+always admits traffic from the pod's own node. Every Grafana user can query all logs.
+
+Fluent Bit runs as root (the log files are readable by root only) but without capabilities, with a read-only root
+filesystem, without a Kubernetes API token, and with only the two log directories mounted read-only.
+
+#### Rollback
+
+- **A bad change:** `helm -n monitoring history victoria-logs` (or `fluent-bit`), then
+  `helm -n monitoring rollback <release> <revision>`, and revert the PR.
+- **Stop collecting now:** `helm -n monitoring uninstall fluent-bit`. The stored logs stay searchable. Running 42 again
+  resumes where the collector stopped, as far as the node still has the files.
+
+#### Removal
+
+This deletes the logs. Revert the change in `cluster/values/kube-prometheus-stack.yaml` first and run
+`41_monitoring.yml`, so that the data source and the rules go away.
+
+```bash
+helm -n monitoring uninstall fluent-bit
+helm -n monitoring uninstall victoria-logs
+kubectl -n monitoring delete pvc server-volume-victoria-logs-0   # deletes the Longhorn volume too (reclaimPolicy Delete)
+kubectl delete -k cluster/monitoring/logging
+# on every node:
+sudo rm -r /var/lib/homelab-fluent-bit
+```
+
+Then remove the tag `ssd` from mba1 and mba2 in the Longhorn UI (Node → Edit node and disks). The plugin stays on the
+Grafana volume until `grafana cli plugins remove victoriametrics-logs-datasource` is run in the Grafana container.
 
 ### coroot-node-agent (NM-2)
 
@@ -2718,18 +2886,19 @@ Web analytics (Epic #348, spec `docs/100-web-analytics.md`) stores events in sch
 
 #### Alerts (`homelab-webanalytics`)
 
-Rules live in `cluster/values/kube-prometheus-stack.yaml` under `additionalPrometheusRulesMap.homelab-webanalytics`; tests in `cluster/values/tests/webanalytics.test.yml`, `cluster/values/tests/webanalytics-timing.test.yml` (30 s cadence, boundary of the 15 minute hold), `cluster/values/tests/webanalytics-gauges.test.yml` (the two gauge rules, absent-series cases) and `cluster/values/tests/webanalytics-silent.test.yml` (the latch and `WebAnalyticsIngestSilent`, 15 minute grid). Spec §7.9 is the contract for the metric names.
+Rules live in `cluster/values/kube-prometheus-stack.yaml` under `additionalPrometheusRulesMap.homelab-webanalytics`; tests in `cluster/values/tests/webanalytics.test.yml`, `cluster/values/tests/webanalytics-timing.test.yml` (30 s cadence, boundary of the 15 minute hold), `cluster/values/tests/webanalytics-gauges.test.yml` (the two gauge rules, absent-series cases) and `cluster/values/tests/webanalytics-silent.test.yml` (`WebAnalyticsIngestSilent` and `WebAnalyticsLastEventMissing`, 15 minute grid). Spec §7.9 is the contract for the metric names.
 
 | Alert | Fires when | For | Severity | First checks |
 |-------|------------|-----|----------|--------------|
 | `WebAnalyticsIngestSpike` | accepted events in the last hour > 500 **and** > 3 × the 7-day average of the hourly count (recording rule `webanalytics:accepted:increase1h`, current hour excluded) | 15m | warning | compare `webanalytics_edge_dropped_total` and `webanalytics_events_rejected_total`; Cloudflare analytics for a bot burst on `/api/v`; the cap state in `GET /api/webanalytics/status` |
 | `WebAnalyticsRejectRatioHigh` | rejects (all reasons except `erased`) > 100/h **and** > 50 % of rejects plus accepted | 30m | info | version mismatch between furchert-ch and data-service (spec §6.2), reasons in `webanalytics_events_rejected_total` |
 | `WebAnalyticsIngestCapped` | `max(webanalytics_ingest_capped) == 1`: the hourly (2 500) or daily (10 000) ingest cap is reached | 5m | warning | `GET /api/webanalytics/status` (`dailyCap`, `capped`), spike and reject counters, then data-service's runbooks "purge a poisoned day" and "adjust caps" |
-| `WebAnalyticsIngestSilent` | no analytics event accepted for 7 days, or for 24 hours after a week that averaged at least 50 events per day; armed by the first accepted events (latch `webanalytics:accepted:last_seen_timestamp`; the 50 per day baseline is frozen in `webanalytics:accepted:baseline_per_day`); both `data-service` and `furchert-ch` deployments available | 1h | info | the furchert-ch collect route and `ANALYTICS_*` flags, the tracker, the forward queue and token, `GET /api/webanalytics/status`, caps and rejects; a planned stop (kill switch, caps 0) fires it too, silence it for the duration |
+| `WebAnalyticsIngestSilent` | no analytics event stored for 30 days (owner decision 2026-12-22, #450), or for 24 hours after a week that averaged at least 50 events per day; the time is data-service's gauge `webanalytics_last_event_timestamp_seconds` (the 50 per day baseline is frozen in `webanalytics:accepted:baseline_per_day`); both `data-service` and `furchert-ch` deployments available | 1h | info | the furchert-ch collect route and `ANALYTICS_*` flags, the tracker, the forward queue and token, `GET /api/webanalytics/status`, caps and rejects; a planned stop (kill switch, caps 0) fires it too, silence it for the duration |
+| `WebAnalyticsLastEventMissing` | data-service is scraped, but `webanalytics_last_event_timestamp_seconds` is absent or NaN, so `WebAnalyticsIngestSilent` cannot fire | 1h | warning | the running data-service version exports the gauge; its log for a failed read at startup; whether `webanalytics.events` holds any event |
 | `WebAnalyticsSecondLineRejects` | any increase of `webanalytics_events_rejected_total` in the last hour for a reason other than `erased` and `visitor_cap` | 0m | warning | the `reason` label; contract mismatch or an attack that passed furchert-ch's validation; data-service logs (class only) |
 | `WebAnalyticsTableLarge` | `max(webanalytics_raw_table_bytes) > 3 GiB` (total relation size of `webanalytics.events`; about 2.0 to 2.2 GB is expected at the caps; the volume is 10 GiB since homelab#359) | 1h | warning | retention job log, caps, volume headroom (owner checks below), data-service's "purge a poisoned day" |
 
-`info` alerts are normally visible only in Prometheus and Alertmanager, because the chart's `InfoInhibitor` suppresses them in Discord unless a warning fires in the same namespace. The gauge rules `WebAnalyticsIngestCapped` and `WebAnalyticsTableLarge` read the gauges of data-service WA-5 (`webanalytics_ingest_capped`, `webanalytics_raw_table_bytes`); `WebAnalyticsTableLarge` has no series until the first successful measurement and does not fire then. `WebAnalyticsIngestSilent` (WA-6, #352) is gated by the latch recording rule and stays inert until the first events: it can be applied before the go-live end-to-end checklist, which then arms it (the checklist's events followed by a quiet week fire it on day 7, or on day 1 after a busy week). A Prometheus outage longer than one day loses the latch (the next accepted event rebuilds it). After `41_monitoring.yml`, `/api/v1/rules` shows the rule `ok` and `inactive`, and after the checklist the series `webanalytics:accepted:last_seen_timestamp` exists.
+`info` alerts are normally visible only in Prometheus and Alertmanager, because the chart's `InfoInhibitor` suppresses them in Discord unless a warning fires in the same namespace. The gauge rules `WebAnalyticsIngestCapped` and `WebAnalyticsTableLarge` read the gauges of data-service WA-5 (`webanalytics_ingest_capped`, `webanalytics_raw_table_bytes`); `WebAnalyticsTableLarge` has no series until the first successful measurement and does not fire then. `WebAnalyticsIngestSilent` (WA-6, #352, #450) reads the time of the last stored event from data-service, which seeds it from the database at startup, so a restart or a scrape gap does not make it stale. While data-service is not scraped the alert cannot fire and `NetmonDataServiceDown` fires instead; if the scrape works but the gauge is absent, or NaN because data-service knows no stored event (also after a failed read at startup), `WebAnalyticsLastEventMissing` fires. Apply these rules only after the data-service version with the gauge is live, otherwise `WebAnalyticsLastEventMissing` fires after an hour. Limit: withdrawing consent or purging a day deletes stored events, so after the next data-service restart the gauge can show an earlier event and the alert can fire sooner. After `41_monitoring.yml`, `/api/v1/rules` shows both rules `ok`, and `count(webanalytics_last_event_timestamp_seconds)` returns 1.
 
 **Rollout.** Merge, then run `ansible-playbook infra/playbooks/41_monitoring.yml --check --diff` from an up-to-date checkout of `main`. Stop if the diff shows anything except the new PrometheusRule; then run the playbook, and a second run must show no change. Afterwards (all read-only; paste into a `bash` subshell, type `bash` first, because the block uses `exit`):
 
@@ -5627,9 +5796,11 @@ ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_over
 | `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
 | `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
 
-**Known gap:** these alerts can stay silent. Alertmanager may run on the affected node, and Prometheus
-loses its volume when mba1 is affected, because its only replica is there (#407). Only an off-cluster
-heartbeat covers that (#299).
+**Known gap:** these alerts can stay silent. A second Alertmanager runs on another node, but two things
+exist only once: Prometheus' volume replica, which is on mba1 (#407), and the CoreDNS pod (check with
+`kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide`). If the node with CoreDNS loses the pod
+network but stays `Ready`, CoreDNS is not moved, and the other Alertmanager probably cannot resolve
+Discord. Only an off-cluster heartbeat covers these cases (#299).
 
 **Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
 `k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
