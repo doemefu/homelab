@@ -23,9 +23,8 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: n8n
-          # Pinned 2.46.4 (Dependabot PR #330, merged 2026-11-06). Multi-arch OCI index digest verified
-          # 2026-11-06 against registry-1.docker.io (linux/amd64 + linux/arm64). Fixes the 2026-10-28 n8n
-          # advisory batch. An image change is its own planned rollout: playbook 52 refuses it without
+          # Tag and multi-arch index digest are bumped by Dependabot; the version is named only in the image
+          # line (#273). An image change is its own planned rollout: playbook 52 refuses it without
           # n8n_image_change_ack (PVC backup first, club re-tests) — see DEPLOYMENT.md "n8n → Upgrade".
           # SQLite migrations are forward-only (2.46 adds two irreversible ones): never point an older
           # image at a PVC a newer image has migrated.
