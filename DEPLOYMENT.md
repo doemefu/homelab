@@ -2643,7 +2643,7 @@ A new in-cluster caller, a label change in a caller's manifest or a cloudflared 
 | 4 | `kubectl -n apps get pods -l app=auth-service` | Ready, restart count unchanged (probes) |
 | 5 | Log out of and in to furchert.ch, then open `/dashboard/auth` and `/dashboard/network` (ADMIN) | login works; users, clients, JWKS and network data load |
 | 6 | furchert.ch `/dashboard/devices` | devices load (device-service validates the token) |
-| 7 | Prometheus: `sum(increase(container_net_tcp_successful_connects_total{container_id=~"/k8s/apps/data-service-.*",destination=~".*:8080"}[5m]))` and `time() - netmon_collector_last_success_timestamp_seconds{collector="login-events"}` | above 0; age stays below about 60 s (2026-12-22: at most 45 s) |
+| 7 | Prometheus: `sum(increase(container_net_tcp_successful_connects_total{container_id=~"/k8s/apps/data-service-.*",destination=~".*:8080"}[5m]))` and `time() - netmon_collector_last_success_timestamp_seconds{collector="login-events"}` | above 0; age up to about 75 s is normal, with peaks to about 135 s (6 h without the policy, 2026-12-22). An age that keeps growing past 3 minutes is a failure |
 | 8 | One tool call each through the mcp-hub and club-mcp connectors; then `kubectl -n apps logs deploy/mcp-hub --since=2h` and the same for `deploy/club-mcp` | calls succeed; `jwks_refreshed`, no `jwks_fetch_failed` |
 | 9 | SSO login on `https://ai.furchert.ch` | works |
 
