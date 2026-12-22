@@ -648,10 +648,15 @@ detect-changes  (Detect Changed Areas — dorny/paths-filter dispatcher)
                    ci-summary  (CI Summary — required status check)
 ```
 
-Path filtering keeps PRs fast: a YAML-only change skips Ansible Lint and
-kubeconform, an Ansible-only change skips kubeconform, and so on. `CI Summary`
-is the only check the branch ruleset requires; it passes when every dependency
-is `success` or `skipped` and fails on any `failure`/`cancelled`.
+Path filtering keeps PRs fast: a `cluster/`-only change skips Ansible Lint, an
+`infra/`-only change skips kubeconform and conftest (except
+`infra/roles/k3s/defaults/main.yml`, which holds the Kubernetes version), a
+docs-only change skips both, and so on. A change to `ci.yml` itself runs every
+job. The filters use `predicate-quantifier: some-with-excludes`, so a `!…`
+pattern only excludes; a file that changes a job's result must be listed in that
+job's filter. `CI Summary` is the only check the branch ruleset requires; it
+passes when every dependency is `success` or `skipped` and fails on any
+`failure`/`cancelled`.
 
 ### What each check enforces
 
