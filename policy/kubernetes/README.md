@@ -39,9 +39,12 @@ Install conftest (`brew install conftest` / `go install github.com/open-policy-a
 # Unit-test the policies themselves.
 conftest verify --policy policy/kubernetes/
 
-# Lint each per-app overlay against the policies.
+# Lint the rendered manifests against the policies (same list as in ci.yml).
 for d in cluster/apps/auth-service cluster/apps/device-service \
-         cluster/apps/litellm cluster/apps/n8n cluster/apps; do
+         cluster/apps/data-service cluster/apps/mcp-hub \
+         cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent \
+         cluster/apps cluster; do
   echo ">>> $d"
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
