@@ -261,10 +261,12 @@ The kube-apiserver on raspi5 writes an audit log to `/var/log/k3s-audit/audit.lo
   (`system:nodes`); exec/attach/port-forward/proxy (already when the session opens) and
   container log reads; all writes. Dropped: leases, events, token/access reviews, status heartbeats,
   kubelet reads, all other reads, non-resource URLs (health, metrics, discovery).
-- **Retention:** the apiserver rotates the file at 20 MB and keeps up to 10 gzip-compressed backups for
-  at most 7 days (`k3s_audit_log_maxsize`, `_maxbackup`, `_maxage`), so it stays around 50 MB on the
-  SD card. Expected volume is ~20 MB/day (mostly Flux server-side-apply dry-runs); measure it a day
-  after rollout (`sudo ls -la /var/log/k3s-audit/`) and adjust `_maxbackup` if 7 days do not fit.
+- **Retention:** the apiserver rotates the file at 20 MB and keeps up to 20 gzip-compressed backups for
+  at most 7 days (`k3s_audit_log_maxsize`, `_maxbackup`, `_maxage`). Measured in November 2026 (#340):
+  about 2 MB/h, so one rotation in about 10 h and about 1.25 MB per backup. 20 backups cover about 8 days,
+  so the 7-day limit decides, and the directory stays below about 45 MB on the SD card. Check with
+  `sudo ls -la /var/log/k3s-audit/`. Raise `_maxbackup` only if there are 20 backups and the oldest one is
+  younger than 7 days; applying it restarts the k3s server.
   `--audit-log-mode=batch` keeps the writes out of the request path.
 - **Read:** `ssh ansible@192.168.1.61 "sudo tail -n 20 /var/log/k3s-audit/audit.log | jq -c '{user: .user.username, verb, uri: .requestURI, code: .responseStatus.code}'"`
 - **Disable** (rollback): `ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5 -e '{"k3s_audit_log_enabled": false}'`
