@@ -4226,17 +4226,10 @@ Re-run the rollout (`ansible-playbook infra/playbooks/54_club_assistant.yml` aft
 image tag) to scale the Deployment back up with the new image — do not `scale --replicas=1`
 manually onto the old image.
 
-> **Gotcha:** never run `ansible-playbook infra/playbooks/54_club_assistant.yml --check` while
-> Open WebUI is scaled to 0. The playbook's rollout-wait task ("Open WebUI Rollout warten") polls
-> `status.availableReplicas == spec.replicas` with `retries: 30` / `delay: 10` (a 300s budget).
-> `--check` mode never actually applies the Deployment back to `replicas: 1`, so the condition
-> never becomes true and the play stalls through the full 300s retry budget before failing.
-> Observed 2026-08-29: a `--check` run against a scaled-to-0 Deployment stalled through that
-> budget as part of an observed ~12 min Open WebUI downtime window; `kubectl apply -f
-> cluster/apps/open-webui/{pvc,deployment,service}.yaml` recovered it directly, and the playbook
-> re-run afterwards reported `changed=0` (idempotent). For a scaled-to-0 restore or upgrade,
-> apply the manifests directly with `kubectl apply` first, then run `54_club_assistant.yml`
-> afterwards for idempotency — never use `--check` as the first step while replicas=0.
+> **Note:** a `--check` run of `54_club_assistant.yml` while Open WebUI is scaled to 0 no longer hangs
+> (#58): the rollout wait uses the `kubectl rollout status` conditions, which `replicas: 0` meets at once.
+> The check says nothing about the start of the new pod; a real run waits up to 900 s for it. If the
+> wait ends in an error, the rollout itself continues: `kubectl -n apps rollout status deploy/open-webui`.
 
 Optional no-downtime pre-copy of `webui.db` only, useful if you want a snapshot *before* scaling
 to 0 (e.g. to diff schema before/after):

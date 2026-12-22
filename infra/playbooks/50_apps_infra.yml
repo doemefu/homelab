@@ -326,6 +326,28 @@
                 targetPort: 9187
       delegate_to: localhost
 
+    # Same conditions as `kubectl rollout status` for a StatefulSet (#58), so that a bad image fails here
+    # and not silently later. Kubernetes omits status fields that are zero, hence default(0).
+    - name: PostgreSQL Rollout warten (bis zu 900s)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: apps/v1
+        kind: StatefulSet
+        name: postgresql
+        namespace: "{{ apps_namespace }}"
+      register: postgresql_sts_info
+      until: >
+        postgresql_sts_info.resources | length > 0 and
+        (postgresql_sts_info.resources[0].status.observedGeneration | default(0)) >=
+        postgresql_sts_info.resources[0].metadata.generation and
+        (postgresql_sts_info.resources[0].status.readyReplicas | default(0)) >=
+        postgresql_sts_info.resources[0].spec.replicas and
+        (postgresql_sts_info.resources[0].status.currentRevision | default('')) ==
+        (postgresql_sts_info.resources[0].status.updateRevision | default(''))
+      retries: 90
+      delay: 10
+      delegate_to: localhost
+
     # --- InfluxDB 2 ---
     - name: InfluxData Helm Repo hinzufügen
       kubernetes.core.helm_repository:
@@ -683,6 +705,32 @@
               - name: metrics
                 port: 9234
                 targetPort: 9234
+      delegate_to: localhost
+
+    # Same conditions as in 53_litellm.yml (#58).
+    - name: Mosquitto Rollouts warten (bis zu 900s)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: apps/v1
+        kind: Deployment
+        name: "{{ item }}"
+        namespace: "{{ apps_namespace }}"
+      loop:
+        - mosquitto
+        - mosquitto-exporter
+      register: mosquitto_deploy_info
+      until: >
+        mosquitto_deploy_info.resources | length > 0 and
+        (mosquitto_deploy_info.resources[0].status.observedGeneration | default(0)) >=
+        mosquitto_deploy_info.resources[0].metadata.generation and
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0)) >=
+        mosquitto_deploy_info.resources[0].spec.replicas and
+        (mosquitto_deploy_info.resources[0].status.replicas | default(0)) <=
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0)) and
+        (mosquitto_deploy_info.resources[0].status.availableReplicas | default(0)) >=
+        (mosquitto_deploy_info.resources[0].status.updatedReplicas | default(0))
+      retries: 90
+      delay: 10
       delegate_to: localhost
 
     # --- Prometheus ServiceMonitors ---
