@@ -96,7 +96,7 @@ Both images exist for amd64 and arm64 and are pinned by tag and index digest.
 
 1. **Store: VictoriaLogs single node.** It has the smallest footprint and the fewest knobs, needs no label design, and its ingestion paths include Loki push and journald, so the collector choice stays open.
 2. **Collector: Fluent Bit DaemonSet.** It covers pod logs in phase 1 and journald in phase 3 with the same agent. Its filesystem buffer covers the Mac resets and store restarts.
-   - The buffer and position files are on the node's disk, on raspi5 an SD card. The buffer is therefore limited to 100 MB and used only while the store is away; the oldest records are dropped first.
+   - Every chunk passes through a file on the node's disk and is deleted after delivery; on raspi5 that disk is an SD card. The load there is small: an estimated 400 short-lived files per hour, plus the updates of the position file. The files are limited to 100 MB, and the oldest are dropped first. During a store outage that lasts for about half a day to a day on the busiest node (estimate).
    - **No Kubernetes filter.** Namespace, pod and container come from the log file name. Pod labels are not needed for the queries in mind, and without the filter the collector needs no access to the API server or the kubelet.
    - Output: the `http` output with `json_lines` to VictoriaLogs' `/insert/jsonline`.
    - Fallback: vlagent.
@@ -113,8 +113,8 @@ Both images exist for amd64 and arm64 and are pinned by tag and index digest.
 7. **Not Loki**, for this cluster, because of the heavier collector (Alloy, now that Promtail is removed), the more complex small-scale configuration, and the larger memory budget. Loki stays the alternative if Grafana-native integration becomes more important than footprint.
 8. **Content: an allowlist for `apps`.** The platform namespaces are collected completely, but in `apps` only containers whose log content has been reviewed. A new app is not collected by default.
    - LiteLLM is left out completely in phase 1 (may contain request content), and so are Open WebUI and Mosquitto (client addresses).
-   - mcp-hub, club-mcp and n8n are candidates that need a review and the owner's agreement first.
-   - Lines with client addresses, user names or request content from Grafana, cloudflared, PostgreSQL and device-service are dropped on the node.
+   - Left out for now: club-mcp (reviewed, can be added), mcp-hub (its caller fields must be removed first) and n8n (free text, not planned).
+   - Lines with client addresses, user names or request content from Grafana, cloudflared and device-service are dropped on the node. From PostgreSQL only known line starts are kept.
 
 ## Phases
 
