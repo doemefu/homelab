@@ -851,7 +851,7 @@ additionalPrometheusRulesMap:
   # data-service (job data-service, ServiceMonitor monitoring/data-service). The collect path is dark
   # until WA-6, so before go-live there is no traffic and none of these rules can fire.
   # WebAnalyticsIngestSilent (WA-6, #352, #450) reads the gauge of the last stored event;
-  # WebAnalyticsLastEventMissing reports when that gauge is absent. The gauge rules (IngestCapped, TableLarge, #351
+  # WebAnalyticsLastEventMissing reports when that gauge is absent or NaN. The gauge rules (IngestCapped, TableLarge, #351
   # part 2) read the gauges exported by data-service WA-5 (#56). max() across pods: a rollout briefly
   # runs two pods, and the gauges are per pod.
   # severity info: routed like everything else, but the chart's InfoInhibitor suppresses info alerts in
@@ -966,8 +966,8 @@ additionalPrometheusRulesMap:
           # (#450): traffic is low, and quiet periods of 25 days ended by themselves. The time comes from
           # data-service's gauge of the last stored event, which is read from the database at startup, so a
           # restart or a scrape gap does not make it stale; max() because a rollout briefly runs two pods.
-          # Without the gauge the alert cannot fire: NetmonDataServiceDown reports a failed or missing scrape,
-          # WebAnalyticsLastEventMissing a scrape without the gauge. It keeps firing until events return. Both
+          # Without a value (absent or NaN) the alert cannot fire: NetmonDataServiceDown reports a failed or
+          # missing scrape, WebAnalyticsLastEventMissing a scrape without a value. It keeps firing until events return. Both
           # deployments must be available at evaluation time (kube-state-metrics), a per-moment check: an
           # outage that already ended does not suppress the alert, a running outage does. Enquiries are not
           # counted (they are not stored as events). Planned stops (kill switch, caps 0) make
@@ -1002,12 +1002,18 @@ additionalPrometheusRulesMap:
                 caps, rejects). Enquiries do not count. A planned stop (kill switch, caps 0) also fires it:
                 silence it for the duration. Spec: docs/100-web-analytics.md §7.9; first checks in
                 DEPLOYMENT.md "Web analytics (WA-5): alerts, Cloudflare rules and owner checks".
-          # The gauge behind WebAnalyticsIngestSilent is absent although data-service is scraped (#450). The up
-          # clause leaves a failed or missing scrape to NetmonDataServiceDown. data-service exports no value
-          # until it has read a last event from the database; 1 hour covers a restart and its retry.
+          # The gauge behind WebAnalyticsIngestSilent has no value although data-service is scraped (#450). Two
+          # cases: absent (a data-service version without the gauge) and NaN (gauge != gauge is true only for
+          # NaN), which data-service exports while it knows no stored event, also when the read at startup and
+          # its retry after 5 minutes failed. max() ignores a NaN pod next to one with a value (rollout). The
+          # up clause leaves a failed or missing scrape to NetmonDataServiceDown.
           - alert: WebAnalyticsLastEventMissing
             expr: >-
-              absent(webanalytics_last_event_timestamp_seconds)
+              (
+                absent(webanalytics_last_event_timestamp_seconds)
+                or
+                max(webanalytics_last_event_timestamp_seconds) != max(webanalytics_last_event_timestamp_seconds)
+              )
               and on()
               max(up{job="data-service"}) == 1
             for: 1h
@@ -1015,10 +1021,10 @@ additionalPrometheusRulesMap:
               severity: warning
               namespace: apps
             annotations:
-              summary: "The web analytics last-event metric is missing"
+              summary: "The web analytics last-event metric has no value"
               description: >-
                 Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent
-                for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service
+                or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service
                 version exports the gauge, its log for a failed read at startup, and whether
                 webanalytics.events holds any event. DEPLOYMENT.md "Web analytics (WA-5): alerts, Cloudflare
                 rules and owner checks".

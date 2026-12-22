@@ -9,11 +9,15 @@ rule_files:
   - rules.yaml
 evaluation_interval: 15m
 tests:
-  # Never an event: the counter is flat at 0 and the gauge does not exist: silent for 25 days.
+  # Never an event: the counter is flat at 0 and the gauge is NaN for 25 days: WebAnalyticsIngestSilent is silent, WebAnalyticsLastEventMissing reports it.
   - interval: 15m
     input_series:
       - series: "webanalytics_events_accepted_total"
         values: "0 0x2399"
+      - series: "webanalytics_last_event_timestamp_seconds"
+        values: "NaN+0x2400"
+      - series: "up{job=\"data-service\"}"
+        values: "1x2400"
       - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"data-service\"}"
         values: "1x5000"
       - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"furchert-ch\"}"
@@ -28,13 +32,22 @@ tests:
       - eval_time: 34560m
         alertname: WebAnalyticsIngestSilent
         exp_alerts: []
-  # Before and after go-live: 14 days without the gauge, then 96 events per day: silent before and after.
+      - eval_time: 34560m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts:
+          - exp_labels:
+              severity: "warning"
+              namespace: "apps"
+            exp_annotations:
+              summary: "The web analytics last-event metric has no value"
+              description: "Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service version exports the gauge, its log for a failed read at startup, and whether webanalytics.events holds any event. DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
+  # Before and after go-live: 14 days with the gauge at NaN, then 96 events per day: silent before and after.
   - interval: 15m
     input_series:
       - series: "webanalytics_events_accepted_total"
         values: "0 0x1343 1+1x1055"
       - series: "webanalytics_last_event_timestamp_seconds"
-        values: "_x1345 1210500+900x1055"
+        values: "NaN+0x1344 1210500+900x1055"
       - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"data-service\"}"
         values: "1x5000"
       - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"furchert-ch\"}"
@@ -382,7 +395,7 @@ tests:
             exp_annotations:
               summary: "No web analytics events were accepted for 30 days (24 hours after a busy week)"
               description: "data-service has accepted no analytics event (last event 30d 1h 15m 0s ago) for 30 days, or for 24 hours after a week that averaged at least 50 events per day, although data-service and furchert-ch are up. Check the furchert-ch collect route and the ANALYTICS_* flags, the tracker (consent bar and bundle), the forward queue and token, and data-service (GET /api/webanalytics/status, caps, rejects). Enquiries do not count. A planned stop (kill switch, caps 0) also fires it: silence it for the duration. Spec: docs/100-web-analytics.md §7.9; first checks in DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
-  # Gauge missing although data-service is scraped (an older version, or no last event read): WebAnalyticsLastEventMissing is silent at 45m, firing at 60m and gone once the gauge appears at 120m.
+  # Gauge absent although data-service is scraped (a version without it): WebAnalyticsLastEventMissing is silent at 45m, firing at 60m and gone once the gauge appears at 120m.
   - interval: 15m
     input_series:
       - series: "webanalytics_events_accepted_total"
@@ -406,8 +419,8 @@ tests:
               severity: "warning"
               namespace: "apps"
             exp_annotations:
-              summary: "The web analytics last-event metric is missing"
-              description: "Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service version exports the gauge, its log for a failed read at startup, and whether webanalytics.events holds any event. DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
+              summary: "The web analytics last-event metric has no value"
+              description: "Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service version exports the gauge, its log for a failed read at startup, and whether webanalytics.events holds any event. DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
       - eval_time: 60m
         alertname: WebAnalyticsIngestSilent
         exp_alerts: []
@@ -415,6 +428,67 @@ tests:
         alertname: NetmonDataServiceDown
         exp_alerts: []
       - eval_time: 120m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts: []
+  # Gauge NaN although data-service is scraped (the read at startup failed): WebAnalyticsLastEventMissing is silent at 45m, firing at 60m and gone once a stored event gives the gauge a value at 135m.
+  - interval: 15m
+    input_series:
+      - series: "webanalytics_events_accepted_total"
+        values: "0x48"
+      - series: "webanalytics_last_event_timestamp_seconds"
+        values: "NaN+0x8 8100x40"
+      - series: "up{job=\"data-service\"}"
+        values: "1x48"
+      - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"data-service\"}"
+        values: "1x5000"
+      - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"furchert-ch\"}"
+        values: "1x5000"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts:
+          - exp_labels:
+              severity: "warning"
+              namespace: "apps"
+            exp_annotations:
+              summary: "The web analytics last-event metric has no value"
+              description: "Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service version exports the gauge, its log for a failed read at startup, and whether webanalytics.events holds any event. DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
+      - eval_time: 120m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts:
+          - exp_labels:
+              severity: "warning"
+              namespace: "apps"
+            exp_annotations:
+              summary: "The web analytics last-event metric has no value"
+              description: "Prometheus scrapes data-service, but webanalytics_last_event_timestamp_seconds has been absent or NaN for 1 hour, so WebAnalyticsIngestSilent cannot fire. Check that the running data-service version exports the gauge, its log for a failed read at startup, and whether webanalytics.events holds any event. DEPLOYMENT.md \"Web analytics (WA-5): alerts, Cloudflare rules and owner checks\"."
+      - eval_time: 120m
+        alertname: NetmonDataServiceDown
+        exp_alerts: []
+      - eval_time: 135m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts: []
+  # Rollout with one NaN pod: the other pod still has a value (max), so WebAnalyticsLastEventMissing is silent.
+  - interval: 15m
+    input_series:
+      - series: "webanalytics_last_event_timestamp_seconds{pod=\"a\"}"
+        values: "900x48"
+      - series: "webanalytics_last_event_timestamp_seconds{pod=\"b\"}"
+        values: "NaN+0x48"
+      - series: "up{job=\"data-service\"}"
+        values: "1x48"
+      - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"data-service\"}"
+        values: "1x5000"
+      - series: "kube_deployment_status_replicas_available{namespace=\"apps\", deployment=\"furchert-ch\"}"
+        values: "1x5000"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: WebAnalyticsLastEventMissing
+        exp_alerts: []
+      - eval_time: 600m
         alertname: WebAnalyticsLastEventMissing
         exp_alerts: []
   # Data-service is down during the silence: the alert is silent (the availability alerts cover the outage).

@@ -629,14 +629,14 @@ Page groups: `home` (`/`); `offer` (`/automation`, `/it`); `proof` (`/projects`,
 | `webanalytics_events_rejected_total{reason}` (`shape`, `enum`, `range`, `time`, `path`, `other`; [WA-5] `erased`, `visitor_cap`) | counter | WA-1 |
 | `webanalytics_edge_dropped_total{reason}` | counter | WA-1 |
 | `webanalytics_ingest_capped`, `webanalytics_events_today` (UTC day, `received_at`), `webanalytics_raw_table_bytes` (every 15 min; `pg_total_relation_size` of `webanalytics.events`, i.e. heap, indexes and TOAST; absent until the first successful measurement) | gauge | [WA-5] |
-| `webanalytics_last_event_timestamp_seconds` (Unix time of the last stored event, no labels; read from the database at startup, absent while there has never been an event, never 0; goals count, enquiries do not) | gauge | homelab#450 |
+| `webanalytics_last_event_timestamp_seconds` (Unix time of the last stored event = newest `received_at`, no labels; read from the database at startup; NaN while no stored event is known, also when that read failed, never 0; goals count, enquiries do not; homelab-data-service#91) | gauge | homelab#450 |
 | `netmon_collector_last_success_timestamp_seconds{collector="webanalytics-rollup"}` | gauge | WA-3a (exported only once the collector is enabled, §7.5) |
 
 **Rollup staleness (homelab, WA-3a):** add `webanalytics-rollup` to the `NetmonCollectorStale` 26 h daily class regex and to the 15-min catch-all exclusion, with a promtool test; it must be live (playbook `41_monitoring.yml` run) before the collector is enabled (§7.5).
 
 **Delivery split (homelab#351):** the counter rules (`WebAnalyticsIngestSpike` with its recording rule, `WebAnalyticsRejectRatioHigh`, `WebAnalyticsSecondLineRejects`) shipped first (part 1); the gauge rules (`WebAnalyticsIngestCapped`, `WebAnalyticsTableLarge`) followed once data-service WA-5 exported `webanalytics_ingest_capped` and `webanalytics_raw_table_bytes` (part 2, verified on the live scrape 2026-11-09); both gauge rules use `max()` across pods and carry the static label `namespace: apps`. No separate presence alert rule is added for these metrics (the one exception is `WebAnalyticsLastEventMissing`, homelab#450): after the rules are applied, the owner checks (DEPLOYMENT.md) read the loaded expressions and count the series, and this section is the contract for the metric names. The two `info` alerts (`WebAnalyticsRejectRatioHigh`, `WebAnalyticsIngestSilent`) are normally visible only in Prometheus/Alertmanager (the chart's `InfoInhibitor`). All web analytics alerts carry the static label `namespace: apps` (the namespace of the source series), so the warnings release the info alerts. `WebAnalyticsSecondLineRejects` excludes `erased` and `visitor_cap` (by design); the ratio rule excludes only `erased`.
 
-**WebAnalytics rules** (key `homelab-webanalytics`, single `additionalPrometheusRulesMap`, promtool tests): five rules in WA-5, `WebAnalyticsIngestSilent` in WA-6 (go-live). Since homelab#450 the rule reads `webanalytics_last_event_timestamp_seconds` instead of a time derived from the scraped accepted counter, which went stale when events arrived during a scrape gap. Without an event the gauge is absent and the rule stays inert. A failed or missing scrape is reported by `NetmonDataServiceDown`, a scrape without the gauge by `WebAnalyticsLastEventMissing`. Limit: erasure and purges delete stored events, so after a data-service restart the gauge can show an earlier event. The availability clause (kube-state-metrics, both deployments) is a per-moment check: an outage that already ended does not suppress the alert.
+**WebAnalytics rules** (key `homelab-webanalytics`, single `additionalPrometheusRulesMap`, promtool tests): five rules in WA-5, `WebAnalyticsIngestSilent` in WA-6 (go-live). Since homelab#450 the rule reads `webanalytics_last_event_timestamp_seconds` instead of a time derived from the scraped accepted counter, which went stale when events arrived during a scrape gap. Without a stored event the gauge is NaN and the rule stays inert. A failed or missing scrape is reported by `NetmonDataServiceDown`, a scrape with the gauge absent or NaN by `WebAnalyticsLastEventMissing`. Limit: erasure and purges delete stored events, so after a data-service restart the gauge can show an earlier event. The availability clause (kube-state-metrics, both deployments) is a per-moment check: an outage that already ended does not suppress the alert.
 
 | Alert | Expression (sketch) | For | Severity | WA |
 |---|---|---|---|---|
@@ -646,7 +646,7 @@ Page groups: `home` (`/`); `offer` (`/automation`, `/it`); `proof` (`/projects`,
 | `WebAnalyticsSecondLineRejects` | `sum by (reason) (increase(webanalytics_events_rejected_total{reason!~"erased\|visitor_cap"}[1h])) > 0` | 0m | warning | 5 |
 | `WebAnalyticsTableLarge` | `max(webanalytics_raw_table_bytes) > 3 GiB` (owner decision 2026-11-09: the shared volume is 10 GiB after homelab#359, the total relation size is expected at about 2.0 to 2.2 GB at the caps, so 3 GiB signals growth beyond the cap-based expectation; the gauge is absent until the first measurement and then the rule stays silent) | 1h | warning | 5 |
 | `WebAnalyticsIngestSilent` | `time() - max(webanalytics_last_event_timestamp_seconds)` > 30 days (owner decision 2026-12-22, homelab#450; 7 days before), or > 24 hours when the previous week averaged at least 50 accepted events per day (owner decision 2026-11-09); inert while there has never been an event; the 50 per day baseline is frozen at the last busy hour (`webanalytics:accepted:baseline_per_day`, exactly 50 per day does not count as busy); both `data-service` and `furchert-ch` deployments available at evaluation time; enquiries are not counted | 1h | info | 6 |
-| `WebAnalyticsLastEventMissing` | `absent(webanalytics_last_event_timestamp_seconds)` while `max(up{job="data-service"}) == 1` (homelab#450) | 1h | warning | — |
+| `WebAnalyticsLastEventMissing` | `webanalytics_last_event_timestamp_seconds` absent or NaN (`max(…) != max(…)`) while `max(up{job="data-service"}) == 1` (homelab#450) | 1h | warning | — |
 
 ---
 
@@ -1444,8 +1444,8 @@ WA issue numbers (confirmed by the main session): homelab #349 (WA-0), #350 (WA-
 | # | Item | Sections changed | Affected issues |
 |---|---|---|---|
 | 81 | Owner decision 2026-12-22: the slow path of `WebAnalyticsIngestSilent` goes from 7 to 30 days, because traffic is low and quiet periods of up to 25 days ended by themselves. The 24 hour path after a busy week stays. Replaces the 7 days of rows F12 and 78 and of §17 WA-6 | §7.9 | homelab #450 |
-| 82 | The rule reads the data-service gauge `webanalytics_last_event_timestamp_seconds`; the recording rule `webanalytics:accepted:last_seen_timestamp` is removed (rows 78 to 80 describe the old mechanism) | §7.9 | homelab #450 |
-| 83 | New `WebAnalyticsLastEventMissing` (warning, 1h): the scrape works but the gauge is absent | §7.9, diagram | homelab #450 |
+| 82 | The rule reads the data-service gauge `webanalytics_last_event_timestamp_seconds`; the recording rule `webanalytics:accepted:last_seen_timestamp` is removed (rows 78 to 80 describe the old mechanism) | §7.9 | homelab #450, data-service #91 |
+| 83 | New `WebAnalyticsLastEventMissing` (warning, 1h): the scrape works but the gauge is absent or NaN | §7.9, diagram | homelab #450 |
 
 ### Committed (2026-11-08, WA-0)
 
