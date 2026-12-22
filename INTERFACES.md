@@ -342,7 +342,6 @@ From `59_app_services.yml` (app secrets):
 From `50_apps_infra.yml` (shared infrastructure):
 - `postgresql_password`
 - `influxdb_admin_password`, `influxdb_admin_token`
-- `sentry_dsn` (optional: unset or empty means Sentry is off, and the playbook removes the Secret `sentry-dsn`)
 
 From `41_monitoring.yml` (observability):
 - `grafana_admin_password`
