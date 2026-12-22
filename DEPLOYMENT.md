@@ -209,7 +209,8 @@ kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2
    `k3s --version` on the node). A run that dies after a changed task loses its handlers, and a re-run
    no longer sees a change — restart k3s/k3s-agent by hand in that case.
 8. After the last node, re-run the NetworkPolicy checks #2, #4 and #5 of "data-service NetworkPolicy
-   (#127)" (the upgrade replaces the embedded policy controller).
+   (#127)" and #2-#4 of "auth-service NetworkPolicy (#127)" (the upgrade replaces the embedded policy
+   controller).
 9. After the last node, and after any apt run in the same window, run the stale-engine check of "Stale
    engines after an iscsid restart (#362)" again. The k3s restart itself does not invalidate Longhorn
    engines; an `iscsid` restart does (needrestart after an apt upgrade, an `open-iscsi` package upgrade).
@@ -2782,6 +2783,39 @@ kubectl -n apps wait --for=jsonpath='{.status.phase}'=Succeeded pod/np-test --ti
 | 8 | `kubectl -n apps get pods -l app=data-service` | Ready, restart count unchanged |
 
 **Rollback:** revert the PR. Flux prunes the policy within 10 minutes, or immediately with `flux reconcile kustomization apps --with-source`. Emergency: `flux suspend kustomization apps && kubectl -n apps delete networkpolicy data-service`, merge the revert, run `flux reconcile source git flux-system` (so the resume does not re-apply the old revision), then `flux resume kustomization apps`. Confirm `flux get kustomizations apps` shows it resumed: the Flux sync alert skips suspended Kustomizations.
+
+#### auth-service NetworkPolicy (#127)
+
+`cluster/apps/auth-service/networkpolicy.yaml` admits TCP 8080 only from these pods:
+
+| Caller | Selector | Uses |
+|---|---|---|
+| cloudflared (ns `platform`) | `pod: cloudflared` | everything on `https://auth.furchert.ch` (browser logins, LiteLLM SSO, claude.ai connectors) |
+| furchert-ch | `app: furchert-ch` | token endpoint, admin API, JWKS |
+| device-service | `app: device-service` | JWKS, device-client admin API |
+| data-service | `app: data-service` | JWKS, token endpoint, login-event pull |
+| mcp-hub | `app: mcp-hub` | JWKS |
+| club-mcp | `app: club-mcp` | JWKS |
+
+It restricts ingress only. Node-local traffic is always admitted (kubelet probes, `kubectl port-forward`). Not callers: Prometheus (auth-service exposes only `health` and `info`, no ServiceMonitor), Traefik (no Ingress or IngressRoute exists), n8n and Open WebUI (no OIDC client). Flux (Kustomization `apps`, prune) applies the file on merge and removes it on revert.
+
+A new in-cluster caller, a label change in a caller's manifest or a cloudflared chart bump needs this policy checked in the same change. auth-service is the only identity provider: a missing caller means failing logins or token checks. Do not merge or reconcile it during a k3s upgrade window.
+
+**After merge (verification matrix).** kube-router lets connections that were already open continue, and callers cache the JWKS, so wait 2 minutes before #3 and repeat #5-#8 after about an hour.
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | `kubectl -n apps describe networkpolicy auth-service` | exists, six peers, port 8080 |
+| 2 | `kubectl get --raw /api/v1/namespaces/apps/services/auth-service:8080/proxy/actuator/health` (before the merge: `UP`) | `ServiceUnavailable` / 502: the API server on raspi5 is not an admitted peer. Not conclusive while auth-service runs on raspi5 (node-local) |
+| 3 | `for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w '%{http_code}\n' https://auth.furchert.ch/oauth2/jwks; done` | `200` every time (more than one cloudflared pod) |
+| 4 | `kubectl -n apps get pods -l app=auth-service` | Ready, restart count unchanged (probes) |
+| 5 | Log out of and in to furchert.ch, then open `/dashboard/auth` and `/dashboard/network` (ADMIN) | login works; users, clients, JWKS and network data load |
+| 6 | furchert.ch `/dashboard/devices` | devices load (device-service validates the token) |
+| 7 | Prometheus: `sum(increase(container_net_tcp_successful_connects_total{container_id=~"/k8s/apps/data-service-.*",destination=~".*:8080"}[5m]))` and `time() - netmon_collector_last_success_timestamp_seconds{collector="login-events"}` | above 0; age up to about 75 s is normal, with peaks to about 135 s (6 h without the policy, 2026-12-22). An age that keeps growing past 3 minutes is a failure |
+| 8 | One tool call each through the mcp-hub and club-mcp connectors; then `kubectl -n apps logs deploy/mcp-hub --since=2h` and the same for `deploy/club-mcp` | calls succeed; `jwks_refreshed`, no `jwks_fetch_failed` |
+| 9 | SSO login on `https://ai.furchert.ch` | works |
+
+**Rollback:** revert the PR. Flux prunes the policy within 10 minutes, or immediately with `flux reconcile kustomization apps --with-source`. Emergency (seconds): `flux suspend kustomization apps && kubectl -n apps delete networkpolicy auth-service`, merge the revert, run `flux reconcile source git flux-system`, then `flux resume kustomization apps` and confirm it with `flux get kustomizations apps`.
 
 ### data-service NM-1: Cloudflare keys, scrape and alerts
 
