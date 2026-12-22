@@ -161,6 +161,8 @@ Admission `-version` labels (see "Pod Security Admission (#160)").
 
 #### Upgrade Procedure
 
+For a minor upgrade, start with the gates in "Platform Upgrade Train (#285)" below.
+
 Patch upgrades within one minor are done in place, without draining: `k3s.service` and
 `k3s-agent.service` use `KillMode=process`, so containers keep running while k3s restarts. Draining
 would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui)
@@ -5067,6 +5069,250 @@ ssh raspi5 "sudo rm -f /var/lib/rancher/k3s/server/db/state.db-wal /var/lib/ranc
 # Start k3s
 ssh raspi5 "sudo systemctl start k3s"
 ```
+
+---
+
+## Platform Upgrade Train (#285)
+
+Order and gates for Epic #65. One hop = one row = one maintenance window. For every hop: work through
+the common gate, then the gate of the component. The child issue holds the details of its hop.
+
+### Hop order
+
+Versions checked on 2026-12-22. Take the newest patch of the same minor on the day, except Longhorn
+1.11 (see the matrix).
+
+| # | Component | From → to | Needs before it | Duration | Way back | Issue |
+|---|---|---|---|---|---|---|
+| 1 | Longhorn | 1.7.2 → 1.8.2 | – | B | **none** | #286 |
+| 2 | Longhorn | 1.8.2 → 1.9.2 | 1 | B | **none** | #286 |
+| 3 | cert-manager | 1.17.1 → 1.18.6 | – | C | yes | #287 |
+| 4 | cert-manager | 1.18.6 → 1.19.6 | 3 | C | yes | #287 |
+| 5 | k3s | 1.32.13 → 1.33.13+k3s2 | 2 | A | datastore restore | #289 |
+| 6 | kube-prometheus-stack | 69.3.1 → 96.9.1 | – | D | partly (Grafana) | #290 |
+| 7 | Longhorn | 1.9.2 → 1.10.5 | 2 | B | **none** | #293 |
+| 8 | Longhorn | 1.10.5 → 1.11.2 | 7 | B | **none** | #293 |
+| 9 | k3s | 1.33 → 1.34.13+k3s1 | 4, 5, 6, 8 | A | datastore restore | #291 |
+| 10 | Longhorn | 1.11.2 → 1.12.2 | 8, 9 | B | **none** | #293 |
+| 11 | k3s | 1.34 → 1.35.12+k3s1 | 9, 10 | A | datastore restore | #295 |
+| 12 | Flux | 2.8.5 → 2.9.6 | 9 | E | yes | #292 |
+| 13 | Longhorn | 1.12.2 → 1.13.1 | 9, 10 | B | **none** | #293 |
+| 14 | cert-manager | 1.19.6 → 1.20.5 | 4 | C | yes | #294 |
+| 15 | cert-manager | 1.20.5 → 1.21.4 | 5, 14 | C | yes | #294 |
+| 16 | Flux | 2.9.6 → 2.10.2 | 11, 12 | E | **blocked by CRDs** | #296 |
+| 17 | k3s | 1.35 → 1.36.8+k3s1 | 11, 12, 15 | A | datastore restore | #297 |
+
+Any order that respects "Needs before it" is fine. Do not rest on 1.33 or 1.34: both are end of life.
+
+Duration: **A** 5–10 min per playbook run and node; the 1.32.13 hop took 7–20 min per node (#139).
+**B** 3–5 min playbook plus the engine upgrade, not measured yet. **C** 3–5 min. **D** 10–15 min.
+**E** not measured yet. Add about 10 min for the backups. Write the real time into the child issue.
+
+### Version matrix
+
+| Component | Kubernetes versions | Note |
+|---|---|---|
+| Longhorn 1.7.2 (live) | tested up to 1.30 | already outside its tested range |
+| Longhorn 1.8.2, 1.9.2 | tested 1.31–1.33 | |
+| Longhorn 1.10.5 | tested 1.30–1.33 | |
+| Longhorn 1.11.2 | tested 1.32–1.35 | bridge from 1.33 to 1.34; does **not** contain the fix for #362 |
+| Longhorn 1.11.3 | **needs ≥ 1.34** | not used: the chart metadata still says ≥ 1.25, but its CSI provisioner needs 1.34 |
+| Longhorn 1.12.2 | tested 1.34–1.37 | fixes the slow volume release on k3s ≥ 1.35.9 (longhorn#14182), and #362 per volume, once its engine is upgraded |
+| Longhorn 1.13.1 | needs ≥ 1.34, tested up to 1.36 | |
+| cert-manager 1.17, 1.18 | 1.29–1.33 | |
+| cert-manager 1.19 / 1.20 / 1.21 | 1.31–1.35 / 1.32–1.35 / 1.33–1.36 | 1.22.0 (2026-12-17): 1.34–1.38 |
+| Flux 2.8 / 2.9 / 2.10 | 1.33–1.35 / 1.34.1–1.36 / 1.35.2–1.37 | live 2.8.5 is outside its range until hop 5; 2.10 needs ≥ 1.36.1 on 1.36 |
+| kube-prometheus-stack 96.9.1 | ≥ 1.25 | chart metadata |
+
+Kubernetes end of life: 1.32 2026-02-28 · 1.33 2026-06-28 · 1.34 2026-10-27 · 1.35 2027-02-28 ·
+1.36 2027-06-28.
+
+Sources, all read on 2026-12-22: Longhorn "Best Practices" per version
+([1.12.2](https://longhorn.io/docs/1.12.2/best-practices/)) and
+[release notes](https://github.com/longhorn/longhorn/releases);
+[cert-manager supported releases](https://cert-manager.io/docs/releases/);
+[Flux release notes](https://github.com/fluxcd/flux2/releases) of 2.8.0, 2.9.0 and 2.10.0;
+[chart index](https://prometheus-community.github.io/helm-charts/index.yaml);
+[k3s channels](https://update.k3s.io/v1-release/channels);
+[Kubernetes patch releases](https://kubernetes.io/releases/patch-releases/). Check the row of your hop
+again on the day.
+
+### Once, before the first hop
+
+- [ ] Every node prints `cgroup2fs` for `stat -fc %T /sys/fs/cgroup`. From 1.35 on, the kubelet does not
+      start on cgroup v1.
+- [ ] Mac: helm-diff installed ("Local Tooling"); `kubectl` within one minor of the cluster, check again
+      before every k3s hop.
+- [ ] The self-heal for a lost pod network (#412) is live on both MacBooks. k3s fixes the cause only from
+      1.35.11 and 1.36.7 on, so hops 5 and 9 do not help.
+
+### Common gate (every hop)
+
+**1. Go or no-go.** One "no" = no hop today.
+
+- [ ] The PR of the hop is merged (Flux: ready, not merged), CI is green, and it bumps the pin and
+      `.github/helm-tracking/Chart.yaml` together. A k3s bump also changes both checksums.
+- [ ] Release notes of the target are read. No other change today, the last hop is at least 24 h old.
+- [ ] No snapshot (02:00), restic (03:00) or trim (05:00) job runs during the window.
+- [ ] Nodes `Ready`, no unhealthy pods, `flux get kustomizations -A` all `Ready`, `kubectl get cert -A`
+      all `True`, no alert firing except `Watchdog` and `InfoInhibitor`. `Watchdog` must be visible in
+      Alertmanager; if it is not, silence proves nothing.
+- [ ] kine compaction lag below 50k ("Early warning: `K3sDatastoreLarge` (#150)").
+- [ ] Every attached volume is `healthy`. Two replicas for all except Prometheus (#407). **PostgreSQL on one
+      replica (#419) = no k3s and no Longhorn hop.**
+
+  ```bash
+  kubectl -n longhorn-system get volumes.longhorn.io -o custom-columns='PVC:.status.kubernetesStatus.pvcName,REPLICAS:.spec.numberOfReplicas,STATE:.status.state,HEALTH:.status.robustness,ENGINE:.status.currentImage'
+  ```
+
+- [ ] Both MacBooks are up for less than 324 000 s (3.75 d). They hard-reset at 432 000 s ("MacBook nodes:
+      controlled reboots (#102)", #367), and that must not fall into the window (up to 6 h) or the 24 h
+      after it.
+      Above the limit: reboot that node first, wait until all volumes are `healthy`, then start.
+
+  ```bash
+  for ip in 192.168.1.66 192.168.1.16; do ssh ansible@$ip "hostname; cut -d. -f1 /proc/uptime"; done
+  ```
+
+**2. Backup, and proof that it is readable.** On the LAN, right before the hop.
+
+- [ ] App data: `./scripts/backup-app-data.sh` exits 0, and `shasum -a 256 -c SHA256SUMS` prints only `OK`
+      ("App-data backups to the operator's Mac (#64)" → Verification).
+- [ ] Datastore: run "Manual Backup", then "Restore Test (Non-Destructive)" under "Backup (Restic)". The
+      integrity check prints `('ok',)`. Write the snapshot ID and the k3s version into the child issue.
+- [ ] Off the node: `./scripts/copy-restic-repo.sh` ends without an error.
+
+**3. Hop.** Run the playbook with `--check --diff` first (`20_k3s.yml`: `--check` only), read the output,
+then apply. The output shows more than this hop → stop. Two limits:
+
+- Never add `-v`: with it, `40_platform.yml` prints the tunnel token.
+- Hop 6: the Helm task of `41_monitoring.yml` hides its output (`no_log`), so the dry run shows none of the
+  chart changes. Compare the rendered charts in the hop PR instead (#290).
+
+**4. After.** Repeat the checks of step 1, then log in at `furchert.ch/dashboard` and open Grafana. Repeat
+the checks after 24 h; only then is the hop done. Post versions, times and results in the child issue.
+
+**Stop** when a check fails and the reason is not clear within 15 minutes, or when the same step fails
+twice. Do not start the next hop to repair this one. If the component has a way back, take it; if not,
+leave the cluster as it is, collect logs and fix forward. After a rollback, also revert the pin in git:
+the next playbook run would upgrade again.
+
+### Gate: k3s (hops 5, 9, 11, 17)
+
+- **Backup:** the datastore snapshot from the common gate is the only way back. It must come from the old
+  minor, taken in this window.
+- **Before:** "Upgrade Procedure" under "k3s", steps 1–3 (stale engines, two cloudflared replicas, keep the
+  old binary). The values in `40_platform.yml` fit the Traefik chart of the new release: 1.33.13+k3s2,
+  1.34.13 and 1.35.12 ship chart 40.
+- **Hop:** same section, steps 4–9: raspi5 first, then one MacBook at a time. An agent that stays down for
+  more than 5 minutes loses its pods to other nodes.
+- **After:** all nodes on the new version; `helm history traefik-crd -n kube-system` ends with `deployed`
+  and the Traefik CRDs exist (on the last hop an old job removed four of them, #139); on each MacBook
+  `ip -br a show flannel.1` and `ip route show dev flannel.1` show the device and one route per other node.
+- **Way back:** only the binary within one minor ("Rollback" in that section). Across a minor also the
+  datastore ([k3s docs](https://docs.k3s.io/upgrades/roll-back)); never rehearsed here: stop `k3s-agent` on
+  both MacBooks, put the old binary on all three nodes, restore the noted snapshot on raspi5 ("Full
+  Restore", "Same card, k3s installed"), then start the agents. Everything changed in the cluster since the
+  snapshot is lost, so decide within the window.
+- **Stop:** raspi5 is not `Ready` after 5 minutes → no agent is touched.
+
+### Gate: Longhorn (hops 1, 2, 7, 8, 10, 13)
+
+- **Backup:** there is no downgrade, and snapshots live on the same disks. The app-data dump is the only way
+  out: also run restore test (a) of "App-data backups to the operator's Mac (#64)".
+- **Before:** no volume is `faulted`; "Stale engines after an iscsid restart (#362)" prints `ok` everywhere
+  (needed before every k3s and Longhorn hop until all engines run 1.12.2);
+  all volumes run the engine image of the current version; at least 10 GB free on `/` of every node.
+  - Hop 7: every Longhorn CRD stores only `v1beta2`. This prints `OK` with the number of CRDs:
+
+    ```bash
+    kubectl get crd -o json | jq -e -r '[.items[] | select(.spec.group == "longhorn.io")] as $crds
+      | [$crds[] | select(.status.storedVersions != ["v1beta2"]) | .metadata.name] as $bad
+      | if ($crds | length) == 0 then error("no Longhorn CRDs found")
+        elif ($bad | length) > 0 then error("not migrated: \($bad | join(", "))")
+        else "OK: \($crds | length) Longhorn CRDs" end'
+    ```
+
+  - Hop 10: Longhorn now creates its own NetworkPolicies. Volumes must still attach afterwards.
+- **Hop:** `30_longhorn.yml`. Then upgrade the engine of every volume in the UI ("Longhorn UI (Internal
+  Only)", Volume → Upgrade Engine), one at a time, PostgreSQL last. Longhorn does not do this by itself.
+- **After:** the `ENGINE` column shows the new version for every volume; the three recurring jobs exist
+  ("Recurring Snapshots (#63)"); a volume attaches: restart Open WebUI and open it.
+- **Way back:** none. If only the pre-upgrade job failed, nothing has changed: `helm rollback` to the
+  previous revision.
+- **Hop 10, known problem:** Longhorn renews its webhook certificate once, and depending on timing all
+  `longhorn-manager` pods then crash-loop with `x509: certificate signed by unknown authority`. The playbook
+  shows nothing for up to 15 minutes, so watch the pods in a second terminal from the start:
+  `kubectl -n longhorn-system get pods -l app=longhorn-manager -w`. If it happens, do **not** roll back; follow
+  the [Longhorn guide](https://longhorn.io/kb/troubleshooting-webhook-ca-upgrade-deadlock/). Volumes keep
+  running. Then run `30_longhorn.yml` again (a timeout leaves the Helm release as failed); it must end without
+  an error before any engine is upgraded.
+- **Stop:** a volume is `degraded` for more than an hour, or one engine upgrade fails → leave the other
+  engines alone.
+
+### Gate: cert-manager (hops 3, 4, 14, 15)
+
+- **Backup:** the common gate is enough; the certificates are in the datastore.
+- **Before:** both ClusterIssuers `Ready`, no certificate expires within 14 days.
+- **Hop:** `40_platform.yml`; the chart upgrades its CRDs.
+  - Hop 15: the chart renames the metrics port of its Service. The hop PR also changes the port of the
+    ServiceMonitor `cert-manager` in `41_monitoring.yml` from `tcp-prometheus-servicemonitor` to
+    `http-metrics`, and `41_monitoring.yml` runs right after `40_platform.yml`. Otherwise `CertManagerDown`
+    fires after 15 minutes although cert-manager is healthy. After: `up{job="cert-manager"}` is 1.
+- **After:** `kubectl get clusterissuer` and `kubectl get cert -A` all `True`. Then prove that issuing works
+  (since 1.18, every renewal also creates a new private key):
+
+  ```bash
+  kubectl apply -f - <<'EOF'
+  apiVersion: cert-manager.io/v1
+  kind: Certificate
+  metadata: {name: upgrade-test, namespace: platform}
+  spec:
+    secretName: upgrade-test-tls
+    dnsNames: [upgrade-test.furchert.ch]
+    issuerRef: {name: letsencrypt-staging, kind: ClusterIssuer}
+  EOF
+  kubectl -n platform wait --for=condition=Ready certificate/upgrade-test --timeout=15m
+  kubectl -n platform delete certificate/upgrade-test secret/upgrade-test-tls
+  ```
+
+- **Way back:** `helm rollback cert-manager <revision> -n platform`. Existing certificates stay valid.
+  Hop 15: also put the old port name back and run `41_monitoring.yml` again.
+- **Stop:** the test certificate is not `Ready` after 15 minutes ("DNS-01 Challenge Debug").
+
+### Gate: Flux (hops 12, 16)
+
+- **Backup:** git holds the manifests, the datastore snapshot the objects.
+- **Before:** both checks of "Stored API versions (before a Flux minor upgrade)" pass. Hop 12: the unused
+  copy `cluster/flux-system/flux-system/gotk-components.yaml` is removed in its own PR.
+- **Hop:** the PR regenerates `cluster/flux-system/gotk-components.yaml`. **Merging it is the rollout**: Flux
+  updates itself from `main`. Merge only inside the window.
+- **After:** all controllers run the new version (`kubectl -n flux-system get deploy -o wide`),
+  `flux get all -A` is `Ready`, and the next image bump lands.
+- **Way back:** revert the PR. If Flux no longer reconciles, apply the old file by hand. Hop 16: 2.10 stores
+  `Alert` and `Provider` as `v1`, which the CRDs of 2.9 do not know, so the revert fails on them,
+  even though no such object exists here: the CRD status keeps `v1` as a stored version. Fix forward.
+- **Stop:** a Kustomization is not `Ready` after 15 minutes. The apps keep running without Flux.
+
+### Gate: kube-prometheus-stack (hop 6)
+
+- **Backup:** `grafana-data.tgz` from the common gate, plus a "Longhorn volume snapshot" of the Grafana PVC.
+- **Before:** read the
+  [upgrade notes](https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/UPGRADE.md)
+  from 70 to 96 against `cluster/values/kube-prometheus-stack.yaml`; 90 and 95 drop old values. Apply the
+  CRDs of the target version first, Helm does not.
+- **Hop:** `41_monitoring.yml`. Alerts are blind during the hop.
+- **After:** all targets `up`, all custom rules loaded, dashboards open, the metrics history is still there,
+  and a test alert arrives in Discord within a minute (Alertmanager port-forward: "Access"):
+
+  ```bash
+  curl -s -X POST -H 'Content-Type: application/json' http://localhost:9093/api/v2/alerts \
+    -d '[{"labels":{"alertname":"UpgradeTest","severity":"warning"}}]'
+  ```
+
+- **Way back:** `helm rollback kube-prometheus-stack <revision> -n monitoring`; the new CRDs stay. Grafana
+  migrates its database one way: scale it to 0 and restore the PVC before the old version starts.
+- **Stop:** the test alert does not arrive and the cause is not clear after 30 minutes → roll back.
 
 ---
 
