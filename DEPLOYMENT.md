@@ -5674,6 +5674,38 @@ ssh ansible@<node> "sudo systemctl status k3s"
 ssh ansible@<node> "sudo systemctl status k3s-agent"
 ```
 
+#### Node is dead: pods stuck in Terminating (#408)
+
+When a node dies without a drain, Kubernetes evicts its pods after about 5 minutes, but cannot confirm
+that they are gone. Longhorn is set to resolve this for pods with a Longhorn volume
+(`nodeDownPodDeletionPolicy` in `cluster/values/longhorn.yaml`): it deletes the volume attachment, then
+force-deletes the pod, and the workload starts on another node. Pods without a Longhorn volume are not
+covered.
+
+```bash
+kubectl -n longhorn-system get settings.longhorn.io node-down-pod-deletion-policy   # delete-both-statefulset-and-deployment-pod
+kubectl get pods -A -o wide | grep Terminating
+kubectl -n longhorn-system logs -l app=longhorn-manager --prefix --tail=-1 --since=30m | grep 'on downed node'
+```
+
+- **Needs a healthy replica on another node.** It does not help Prometheus on mba1 (#407) or PostgreSQL
+  while its volume has one replica (#419), and not when the node stays `Ready` without a pod network (#412).
+- **Risk:** if the node is only cut off from the network and not dead, the pod runs twice until the
+  connection is back. What the cut-off side writes in that time is lost, and n8n can run workflows twice.
+  When you know that a node is cut off but still running, switch it off.
+- **A stopped `k3s-agent` has the same effect:** its containers keep running (`KillMode=process`), and
+  Longhorn starts second copies elsewhere. Drain a node before you stop the agent for more than a few
+  minutes.
+
+**Manual fallback,** if pods stay in `Terminating` for more than 15 minutes. Only when the node is really
+powered off (check it on site): the taint tells Kubernetes that nothing runs there any more.
+
+```bash
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+# once the node is back and Ready, remove it, otherwise nothing is scheduled there:
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute-
+```
+
 #### Longhorn volumes degraded
 
 ```bash

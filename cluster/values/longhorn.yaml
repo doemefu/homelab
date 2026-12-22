@@ -13,6 +13,10 @@
 
 defaultSettings:
   defaultReplicaCount: "2"
+  # When a node is down, force-delete its evicted pods that use a Longhorn volume, so that they start on
+  # another node (#408). Longhorn's default `do-nothing` leaves them Terminating until the node is back.
+  # Removing this key does NOT reset the live setting: to go back, set it to do-nothing.
+  nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
 
 persistence:
   defaultClass: true
