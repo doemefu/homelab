@@ -1,6 +1,6 @@
 # 054 — Access-Token Contract: Which Client May Use Which Service
 
-**Status:** decided by the owner on 2026-12-22; takes effect with the merge of this document. Rollout state: §4.
+**Status:** decided by the owner on 2026-12-22. Steps 1 to 4 of the rollout (§4) are live since 2026-12-22; step 5 is the documentation.
 **Tracking:** `doemefu/homelab-auth-service#101`, `doemefu/homelab-device-service#81`, `doemefu/homelab-data-service#25`
 **Producer:** `homelab-auth-service`. **Consumers:** auth-service's own API, `homelab-device-service`, `homelab-data-service`.
 **Unchanged:** the MCP hub and the club MCP server (spec 080 §4), IoT device clients (spec 053), every ID token.
@@ -59,21 +59,26 @@ Rules for auth-service:
 
 A merge to `main` deploys. "Live" means the new pod is ready **and the old one is gone**.
 
+**Live since 2026-12-22**, each step checked by the owner on the dashboard: step 1 `homelab-auth-service#199`,
+step 2 `homelab-device-service#157`, step 3 `homelab-data-service#92`, step 4 `homelab-auth-service#203`. The table is kept as the record of the
+order and for the rollback column.
+
 | Step | Repo | Change | Before merging | Must hold afterwards | Rollback |
 |---|---|---|---|---|---|
 | 1 | auth-service | Issue the audiences of §3 next to the client id. No service checks them yet | this contract | Sign-in and all dashboard pages work, **and still work 20 minutes later** (first refresh); login-event pull, LiteLLM and hub sign-in unchanged. **The issued `aud` values match §3** for `furchert-ch` (user and service token) and `data-service`: read-only query in auth-service `DEPLOYMENT.md`, "Service audiences". The pages alone cannot show this | Revert. Only while 2 and 3 are not live |
 | 2 | device-service | `audiences: https://device.furchert.ch` instead of `furchert-ch`. Issuer, ID-token and ADMIN checks stay | **step 1 live for ≥ 20 minutes** and all its checks passed, the query included | `/dashboard/devices` loads; a token with only `furchert-ch` in `aud` gets 401 (test) | Revert, at any time, independent of 3 and 4 |
-| 3 | data-service | `audiences: https://data.furchert.ch` instead of `furchert-ch`; the three client lists (`netmon.api.allowed-clients`, `webanalytics.api.write-clients`, `read-clients`) go. Issuer, ID-token and scope checks stay, and so does the 403 for any token with a `ROLE_*` authority on `/api/webanalytics/**` (100 §6.1, §8.1) | as step 2 | `/dashboard/network` and `/dashboard/analytics` load; the furchert-ch queue reports no 401 (a second 401 drops a batch) | Revert, at any time, independent of 2 and 4 |
-| 4 | auth-service | `/api/v1/**` requires its own audience instead of the three client ids. **Issued tokens do not change** | as step 2; recommended after 2 and 3 | `/dashboard/auth` loads; login-event pull works; device-service's `clients:admin` token is still accepted (test `existingServiceTokenStillAcceptedOnAdminApi`) | Revert to step 1, at any time |
-| 5 | homelab | Documents that describe today's state: 052 (device-service), 060 §7.5, 080 §4.5, 100 §6.1/§8.1/§11 | 2 to 4 live | — | — |
+| 3 | data-service | `audiences: https://data.furchert.ch` instead of `furchert-ch`; the three client lists (`netmon.api.allowed-clients`, `webanalytics.api.write-clients`, `read-clients`) go. Issuer, ID-token and scope checks stay, and so does the 403 for any token with a `ROLE_*` authority on `/api/webanalytics/**` (100 §6.1, §8.1); `/api/netmon/**` answers it as well now | as step 2 | `/dashboard/network` and `/dashboard/analytics` load; the furchert-ch queue reports no 401 (a second 401 drops a batch) | Revert, at any time, independent of 2 and 4 |
+| 4 | auth-service | `/api/v1/**` requires its own audience instead of the three client ids. **Issued tokens do not change** | as step 2; recommended after 2 and 3 | `/dashboard/auth` loads; login-event pull works; device-service's `clients:admin` token is still accepted (test `existingServiceTokenStillAcceptedOnAdminApi`) | Revert `#203`, at any time |
+| 5 | homelab, furchert-ch | Documents that describe today's state: 052 (device-service), 060 §7.5, 080 §4.5, 100 §6.1/§8.1/§11 | 2 to 4 live | — | — |
 
 - **Why 20 minutes:** tokens live 15 minutes, plus 60 seconds clock skew and a margin. Callers reuse a token until
   shortly before it expires, so older tokens are in use for that long. Steps 2 to 4 need no wait between them, only their checks.
-- **Why the client lists may go in step 3**, although 060 §7.5 documents them as a second check: auth-service issues service
+- **Why the client lists could go in step 3**, although 060 §7.5 had them as a second check: auth-service issues service
   scopes only through `client_credentials` (`ServiceScopes`), and only such tokens carry the data-service name.
-- **Rollback floor:** once step 2 or 3 is live, **auth-service must not go back behind step 1**, not even for an
-  unrelated reason. Tokens would lose the service names, and both services would answer 401. If it cannot be avoided,
-  revert 2 and 3 first, wait until that is live, then revert auth-service.
+- **Rollback floor (active):** while step 2 (`homelab-device-service#157`) or step 3 (`homelab-data-service#92`) is live,
+  **auth-service must not go back behind step 1 (`homelab-auth-service#199`)**, not even for an unrelated reason. Tokens would
+  lose the service names, and both services would answer 401. If it cannot be avoided, revert 2 and 3 first, wait until
+  that is live, then revert auth-service. Step 4 (`homelab-auth-service#203`) can be reverted at any time.
 - No step needs a new secret, environment variable, playbook or database migration.
 
 ## 5. Adding a client or a service later

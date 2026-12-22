@@ -48,8 +48,8 @@ Consequences of 2b:
   broker. They stay registered and reserved for a possible later token route. Their tokens (`aud` = the
   device id, no `role`) are rejected by every resource server, so they grant nothing today. If 2b becomes
   permanent, device-service may stop provisioning them (a device-service and spec change).
-- Devices never call the device-service REST API or `/ws`. Both require an ADMIN token issued to
-  `furchert-ch` (device-service#124), and the tunnel answers 404 for the REST paths (homelab#121).
+- Devices never call the device-service REST API or `/ws`. Both require role ADMIN and
+  device-service's own audience, which only furchert-ch's user tokens carry (device-service#157), and the tunnel answers 404 for the REST paths (homelab#121).
 
 ---
 

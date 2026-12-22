@@ -2,7 +2,7 @@
 
 > Canonical copy (infrastructure repo). The parent workspace file `docs/100-web-analytics.md` forwards here (since homelab#349, WA-0). Relative `adr/` links resolve to `docs/adr/` in this repo. The specialist reports behind §15 are local-only and not part of this repo.
 
-**Status:** Accepted (rev 3.10, owner approval of rev 3.1 2026-11-08; rev 3.2 to 3.9 = review clarifications; rev 3.10 = owner decision of 2026-12-22, homelab#450); committed in WA-0 (homelab#349). Specialist reports folded in (§15); plan review, re-review and the CodeRabbit design review of homelab PR #353 applied; all owner answers of 2026-11-08 applied, including the delivery rule "value first, compliance and hardening late, go-live last" (§18). No open owner question.
+**Status:** Accepted (rev 3.10, owner approval of rev 3.1 2026-11-08; rev 3.2 to 3.9 = review clarifications; rev 3.10 = owner decision of 2026-12-22, homelab#450; rev 3.11 = audience check instead of the client lists, spec 054); committed in WA-0 (homelab#349). Specialist reports folded in (§15); plan review, re-review and the CodeRabbit design review of homelab PR #353 applied; all owner answers of 2026-11-08 applied, including the delivery rule "value first, compliance and hardening late, go-live last" (§18). No open owner question.
 **Epic:** `doemefu/homelab#348` · **Parent worklog:** `20261108-163648-web-analytics-epic-caea` (local-only)
 **Canonical location:** this file (`infrastructure/docs/100-web-analytics.md`). The parent workspace file `docs/100-web-analytics.md` is a forwarder (since `homelab#349`), following the `060` precedent.
 **ADR:** none new. [ADR 0002](adr/0002-network-telemetry-ownership.md) decisions 1 and 2 cover this (analytical data plane; one store, one owner); the push write path is a recorded exception to its decision 3 (§1.4); ADR 0002 carries the dated amendment of 2026-11-08 (WA-0).
@@ -429,7 +429,7 @@ Same-origin `fetch` is covered by `connect-src 'self'` (Report-Only); no inline 
 
 | Item | Contract |
 |---|---|
-| Auth | Bearer; `SCOPE_analytics:write` **and** `sub ∈ webanalytics.api.write-clients` (`[furchert-ch]`); `ROLE_ADMIN` not accepted, and any token carrying a `ROLE_*` authority is rejected with 403 (defence in depth; the `sub` allowlist remains the primary control); own `SecurityFilterChain`, method-specific matchers |
+| Auth | Bearer; `aud` contains `https://data.furchert.ch` (401 otherwise, [spec 054](054-access-token-audiences.md)) **and** `SCOPE_analytics:write`; any token carrying a `ROLE_*` authority is rejected with 403 (defence in depth); own `SecurityFilterChain`, method-specific matchers |
 | Headers | `Cache-Control: no-store`, `Pragma: no-cache` on every response |
 | Errors | problem+json per `060` §7.1; `detail` never echoes input |
 
@@ -474,7 +474,7 @@ An `enquiry` event carries only `eventId`, `type`, `occurredAt`, `receivedAt`; e
 | Status | When | Built in |
 |---|---|---|
 | 200 | envelope valid | WA-1 |
-| 400 / 401 / 403 / 405 / 413 / 415 | schema (incl. `edgeDrops` values outside 0 to 1 000 000), token, scope/`sub` or any `ROLE_*` authority, method, size or more than 200 events (413), content type | WA-1 |
+| 400 / 401 / 403 / 405 / 413 / 415 | schema (incl. `edgeDrops` values outside 0 to 1 000 000), token (incl. a wrong audience), scope or any `ROLE_*` authority, method, size or more than 200 events (413), content type | WA-1 |
 | 429 | cap would be exceeded: `{"accepted": 0, "duplicates": 0, "rejected": 0, "capped": true, "capScope": "hour" \| "day", "retryAt": "…Z"}`, all-or-nothing per batch; nothing of the batch is stored or counted, including its `edgeDrops`; a priority-only batch (goal, enquiry) is never capped | [WA-5] |
 
 ### 6.4 Caps [WA-5]
@@ -657,7 +657,7 @@ Page groups: `home` (`/`); `offer` (`/automation`, `/it`); `proof` (`/projects`,
 | Item | Contract |
 |---|---|
 | Base | `http://data-service.apps.svc.cluster.local:8082/api/webanalytics` |
-| Auth | `SCOPE_analytics:read` and `sub ∈ webanalytics.api.read-clients`; `GET` only; any token carrying a `ROLE_*` authority is rejected with 403 (defence in depth, as in §6.1) |
+| Auth | `aud` as in §6.1 and `SCOPE_analytics:read`; `GET` only; any token carrying a `ROLE_*` authority is rejected with 403 (defence in depth, as in §6.1) |
 | Source | aggregates only (repository test); `/status.ingest` from memory; no visitor id in any response |
 | Range | `from`, `to` (Zurich dates, inclusive); default `to` = `lastCompleteDay`, `from` = `to − 27 d`; span ≤ 366 d; `to` clamped to `lastCompleteDay` (provisional days are never served, §7.5); invalid → 400 `invalid_window` |
 | Range echo | every endpoint that takes a range returns `"range": {"from", "to", "days", "lastCompleteDay", "previous": {"from", "to"} \| null}`; the empty state (before any final rollup) is `{"from": null, "to": null, "days": 0, "lastCompleteDay": null, "previous": null}` |
@@ -850,7 +850,6 @@ One token per scope, never combined; client reused. auth-service: `application.y
 | furchert-ch | `ANALYTICS_UI_ENABLED` (code) | `false` until WA-6 | bar, footer link, tracker, goal |
 | furchert-ch | `ANALYTICS_CONSENT_VERSION` (code) | `1` | §4.3 |
 | furchert-ch | `ANALYTICS_DEV_ORIGIN` (env, optional) | unset | dev `Origin` |
-| data-service | `webanalytics.api.write-clients` / `read-clients` | `[furchert-ch]` | `sub` allowlists |
 | data-service | `webanalytics.ingest.daily-cap` / `hourly-cap` / `visitor-daily-cap` [WA-5] | `10000` / `2500` / `500` | §6.4 |
 | data-service | `webanalytics.retention.events-days` [WA-5] | `396` (min 370) | §7.7 |
 | data-service | `netmon.collectors.webanalytics-rollup.enabled` | `false` explicit default (enabled by the WA-3a follow-up through `NETMON_COLLECTORS_WEBANALYTICS_ROLLUP_ENABLED=true`, §7.5) | rollup kill switch |
@@ -1092,7 +1091,7 @@ Order: **WA-0 → WA-1 → (WA-2a ∥ WA-2b ∥ WA-3a → WA-3b) → (WA-4a → 
 **homelab-data-service: "WA-1: webanalytics ingest API, validation, dedupe and enquiry counter"**
 - Verify in phase 1: Flyway schema handling; `ignore-migration-patterns` default for image rollback; `pg_database_size()` per DB and PVC usage recorded.
 - V6 creates schema, `events`, `daily_ingest_stats`, `daily_enquiries`; app starts on a V5 DB.
-- Write chain tests: wrong scope 403, foreign `sub` 403, `ROLE_ADMIN` user token 403, GET 405, `no-store` incl. 401/403; write token 403 on `/api/netmon/status`.
+- Write chain tests: wrong scope 403, foreign audience 401 (rev 3.11; before: foreign `sub` 403), `ROLE_ADMIN` user token 403, GET 405, `no-store` incl. 401/403; write token 403 on `/api/netmon/status`.
 - C13 with shared fixtures (canonical file `src/test/resources/webanalytics/c13-fixtures.json`, relative time tokens `now±Nm`): > 200 events → 413 (service-level test; over HTTP the 64 KiB cap answers first); `edgeDrops` outside 0 to 1 000 000 → 400; token with any `ROLE_*` authority → 403; size/depth/unknown property → 400/413; missing key → 400 (strict presence); per-event rejection; duplicates; `(pageview_id, seq)` reuse with a different `eventId` → reason `other`, same `eventId` → duplicate; time window; mailto/tel target rejected; path rule `^/([a-z0-9][a-z0-9-]{0,63}(/[a-z0-9][a-z0-9-]{0,63}){0,2})?$` ≤ 200 chars; `(other)` accepted for nav `clickTarget`, rejected for `path`.
 - `daily_ingest_stats` columns, stages and format-only CHECKs; enquiries not counted there, not in `accepted`/`duplicates`; enquiry duplicate within 2 h ignored; invalid enquiry → `rejected`.
 - Enquiry: all non-core fields must be `null`; increments `daily_enquiries` with 2 h dedupe, no `events` row, counted in `webanalytics_enquiries_total` only (not in `accepted`).
@@ -1446,6 +1445,12 @@ WA issue numbers (confirmed by the main session): homelab #349 (WA-0), #350 (WA-
 | 81 | Owner decision 2026-12-22: the slow path of `WebAnalyticsIngestSilent` goes from 7 to 30 days, because traffic is low and quiet periods of up to 25 days ended by themselves. The 24 hour path after a busy week stays. Replaces the 7 days of rows F12 and 78 and of §17 WA-6 | §7.9 | homelab #450 |
 | 82 | The rule reads the data-service gauge `webanalytics_last_event_timestamp_seconds`; the recording rule `webanalytics:accepted:last_seen_timestamp` is removed (rows 78 to 80 describe the old mechanism) | §7.9 | homelab #450, data-service #91 |
 | 83 | New `WebAnalyticsLastEventMissing` (warning, 1h): the scrape works but the gauge is absent or NaN | §7.9, diagram | homelab #450 |
+
+### Revision 3.11 (audience check instead of the client lists, spec 054, 2026-12-22)
+
+| # | Item | Sections changed | Affected issues |
+|---|---|---|---|
+| 84 | data-service requires its own audience `https://data.furchert.ch` (401 otherwise); `webanalytics.api.write-clients` and `read-clients` are removed. Scope check and the 403 for any `ROLE_*` authority stay. furchert-ch sees a wrong audience as 401 instead of 403 | §6.1, §6.3, §8.1, §11, §17 WA-1 | data-service #92, auth-service #101 |
 
 ### Committed (2026-11-08, WA-0)
 
