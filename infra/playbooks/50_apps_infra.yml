@@ -120,16 +120,18 @@
         that:
           - item is match('^[a-z0-9-]{3,32}$')
           - item not in ['backend', 'exporter', 'homeassistant']
-          - ('mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password') in vars
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] is string
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] | length >= 24
-          - vars['mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password'] is not search('[\r\n]')
+          - device_password is string
+          - device_password | length >= 24
+          - device_password is not search('[\r\n]')
         fail_msg: >-
           Device {{ item }}: the id must match [a-z0-9-]{3,32} and must not be backend, exporter or
           homeassistant, and mosquitto_{{ item | replace('-', '_') }}_mqtt_password must be set in the
           SOPS inventory (at least 24 characters, single line, e.g. openssl rand -base64 32).
           See docs/053-mqtt-device-authentication.md.
         quiet: true
+      vars:
+        # An unset password becomes '' and fails the length check.
+        device_password: "{{ lookup('ansible.builtin.vars', 'mosquitto_' ~ (item | replace('-', '_')) ~ '_mqtt_password', default='') }}"
       loop: "{{ mosquitto_devices }}"
       when: mqtt_auth_enabled | bool
       delegate_to: localhost
