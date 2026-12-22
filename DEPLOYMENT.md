@@ -3968,6 +3968,8 @@ Every internal target must be `blocked`. A single `REACHABLE` line means: delete
 
 The name of a private repository becomes public with these files, because this repository is public.
 
+**Before you make a registered repository public, remove its runner** (see "Removal"). The playbook checks this only while it runs, so nothing stops a runner that is already registered.
+
 #### Removal
 
 Order matters: the controller has to clean up its own finalizers before it goes.

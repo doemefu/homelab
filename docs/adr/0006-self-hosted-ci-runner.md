@@ -116,7 +116,7 @@ The workflow uses `runs-on: ${{ vars.CI_RUNNER || 'ubuntu-26.04' }}`. Without th
 
 ## Consequences
 
-- **Positive:** a tested design is ready if more private repositories need runs. Nothing changes until the playbook runs.
+- **Positive:** a prepared design is ready if more private repositories need runs. Nothing changes until the playbook runs.
 - **Negative, once deployed:** a powerful GitHub credential in the cluster; code from a repository runs on a node that also runs platform services; runner image updates at least every two months; chart upgrades with an uninstall; a manual fallback.
 - **Speed is unknown.** mba2 is an old laptop with 4 CPU threads. The pilot has to measure whether a run is faster or slower than on a GitHub-hosted runner.
 
