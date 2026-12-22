@@ -309,6 +309,13 @@
               - port: http
                 path: /actuator/prometheus
                 interval: 30s
+            # Prometheus v3.1.0 sends a duplicate `escaping` parameter for PrometheusText1.0.0, and
+            # Spring Boot 4.2 answers that Accept header with 406 (#418). So this list leaves
+            # PrometheusText1.0.0 out. Remove it when Prometheus is upgraded (#290).
+            scrapeProtocols:
+              - OpenMetricsText1.0.0
+              - OpenMetricsText0.0.1
+              - PrometheusText0.0.4
             namespaceSelector:
               matchNames:
                 - apps

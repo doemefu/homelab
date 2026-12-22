@@ -10,6 +10,8 @@
 #                A built-in kind (core group or a *.k8s.io group) without a schema for a version
 #                means its apiVersion does not exist in that version (a removed API), so it counts
 #                as a failure. So does a directory in which no resource validated at all.
+#                Exception: apiextensions.k8s.io/v1 CustomResourceDefinition, for which the schema
+#                sets publish no schema in any version; it is skipped.
 #
 # Usage: scripts/validate-manifests.sh [DIR ...]   (default: the directory list below)
 # Env:   KUBECONFORM, KUSTOMIZE (binaries, default from PATH; .github/workflows/ci.yml pins both),
@@ -45,8 +47,10 @@ else
            cluster/apps/litellm \
            cluster/apps/n8n \
            cluster/apps/open-webui \
+           cluster/apps/club-mcp \
            cluster/monitoring/coroot-node-agent \
-           cluster/apps; do
+           cluster/apps \
+           cluster; do
     dirs+=("${repo_root}/${d}")
   done
 fi
@@ -96,9 +100,10 @@ validate() {
   if ! problems="$(jq -r '
       def builtin: (.version | contains("/") | not)
         or (.version | split("/")[0] | (contains(".") | not) or endswith(".k8s.io"));
+      def crd: .kind == "CustomResourceDefinition" and .version == "apiextensions.k8s.io/v1";
       [ .resources[]
         | select(.status == "statusInvalid" or .status == "statusError"
-                 or (.status == "statusSkipped" and builtin))
+                 or (.status == "statusSkipped" and builtin and (crd | not)))
         | "  \(.kind)/\(.name) (\(.version)): "
           + (if .status == "statusSkipped" then "apiVersion not served (no schema)"
              else (.msg | gsub("\n"; " ")) end) ] as $problems
