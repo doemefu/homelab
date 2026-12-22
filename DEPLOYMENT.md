@@ -1534,6 +1534,32 @@ kubectl -n monitoring port-forward svc/kube-prometheus-stack-alertmanager 9093:9
 # Open: http://localhost:9093
 ```
 
+#### Alertmanager: two instances (#412)
+
+Two instances run on two different nodes (`replicas: 2`, `podAntiAffinity: hard`), so losing one node
+leaves one Alertmanager. Prometheus itself still runs once (#407, #299). It sends every alert to both
+instances; they agree over port 9094 (TCP and UDP) who notifies, and a silence set on one is copied to
+the other.
+
+```bash
+kubectl -n monitoring get pods -l app.kubernetes.io/name=alertmanager -o wide   # two pods, 2/2, different nodes
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
+curl -s http://localhost:9090/api/v1/alertmanagers | jq '.data.activeAlertmanagers | length'   # 2
+curl -s 'http://localhost:9090/api/v1/query?query=alertmanager_cluster_members' | jq -r '.data.result[].value[1]'   # 2 and 2
+```
+
+- **No volume.** Silences are lost when both pods are replaced at the same time.
+- **When one instance is unreachable,** `AlertmanagerClusterDown` (critical) can fire: one of two counts as
+  "half or more". Look for the node problem first.
+- **An instance that is cut off** can send a duplicate or an early "resolved" to Discord.
+- **When a node dies,** its instance stays `Terminating` and is not recreated on the third node until the
+  node is back or the pod is deleted, so one instance is left. A drain does move it to the third node.
+- **With only one schedulable node,** the second instance stays `Pending`. That is intended.
+- **Rollout:** `41_monitoring.yml`. Helm does not wait for the operator to roll the pods, so run the checks
+  above afterwards. The switch from one to two replaces the existing pod once, and its silences are lost.
+  Alerts that are already firing are probably posted to Discord once more.
+- **Rollback:** revert the PR and run `41_monitoring.yml` again.
+
 #### Prometheus Targets
 
 ```bash
@@ -5594,9 +5620,11 @@ ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_over
 | `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
 | `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
 
-**Known gap:** these alerts can stay silent. Alertmanager may run on the affected node, and Prometheus
-loses its volume when mba1 is affected, because its only replica is there (#407). Only an off-cluster
-heartbeat covers that (#299).
+**Known gap:** these alerts can stay silent. A second Alertmanager runs on another node, but two things
+exist only once: Prometheus' volume replica, which is on mba1 (#407), and the CoreDNS pod (check with
+`kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide`). If the node with CoreDNS loses the pod
+network but stays `Ready`, CoreDNS is not moved, and the other Alertmanager probably cannot resolve
+Discord. Only an off-cluster heartbeat covers these cases (#299).
 
 **Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
 `k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
