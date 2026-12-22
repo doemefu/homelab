@@ -342,7 +342,7 @@ From `59_app_services.yml` (app secrets):
 From `50_apps_infra.yml` (shared infrastructure):
 - `postgresql_password`
 - `influxdb_admin_password`, `influxdb_admin_token`
-- `sentry_dsn`
+- `sentry_dsn` (optional: unset or empty means Sentry is off, and the playbook removes the Secret `sentry-dsn`)
 
 From `41_monitoring.yml` (observability):
 - `grafana_admin_password`
@@ -519,6 +519,7 @@ as a normal node-exporter series.
 | `homelab-backup.sh` on raspi5 (`infra/roles/storage`) | `homelab-backup.prom` | `homelab_backup_exit_code`, `homelab_backup_duration_seconds`, `homelab_backup_last_success_timestamp_seconds`, `homelab_backup_integrity_check_failed` (1 = a nightly `restic check` failed and was not cleared, #301) |
 | `homelab-backup-mark` on raspi5 (`infra/roles/storage`), called over SSH by `scripts/backup-app-data.sh` and `scripts/copy-restic-repo.sh` | `homelab-backup-offnode.prom` | `homelab_backup_offnode_last_success_timestamp_seconds{kind="app-data"\|"restic-copy"}` (node clock, 0 = never, #301) |
 | `homelab-netmon-collect` on every node (`infra/roles/netmon_node`) | `homelab_netmon.prom` | see "Node textfile metrics (NM-3)" below |
+| `homelab-overlay-check` on mba1 and mba2 (`infra/roles/mac_tweaks`) | `homelab_overlay.prom` | label `node`: `homelab_overlay_up` (0 = no pod network, `NodeOverlayDown`), `homelab_overlay_heal_restarts_total` (since boot, `NodeOverlayHealed`), `homelab_overlay_heal_exhausted` (1 = down and the daily restart limit is reached), `homelab_overlay_last_run_timestamp_seconds` (`NodeOverlayCheckStale`) (#412) |
 
 Write the file atomically (temp file in the same directory, then `mv`); a partially written file
 makes node-exporter discard the whole directory and set `node_textfile_scrape_error=1`.
