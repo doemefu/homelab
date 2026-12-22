@@ -212,3 +212,9 @@
     - "{{ mac_tweaks_reboot_script }}"
   when: not mac_tweaks_reboot_enabled
   notify: Reload systemd (mac_tweaks)
+
+# --- Pod network check and self-heal (homelab#412) ---
+# Own tag, so it can be rolled out without the rest of the role: --tags overlay_check.
+- name: Overlay check
+  ansible.builtin.import_tasks: overlay_check.yml
+  tags: [overlay_check]

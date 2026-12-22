@@ -1,0 +1,12 @@
+# Managed by Ansible (role mac_tweaks) — do not edit manually
+[Unit]
+Description=Run homelab-overlay-check.service every minute (homelab#412)
+Documentation=https://github.com/doemefu/homelab/issues/412
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
