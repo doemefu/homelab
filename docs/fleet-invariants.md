@@ -26,8 +26,8 @@ instead, because ID tokens never carry `typ: at+jwt`.
 | Resource server | Repository | Enforcement | Guard test |
 |---|---|---|---|
 | auth-service `/api/v1/**` | doemefu/homelab-auth-service | `IdTokenRejectingValidator` on the bearer decoder: a token with `azp` → 401 (#117) | `IdTokenRejectingValidatorTest.rejectsIdTokens`, `JwtDecoderIdTokenTest.rejectsAnIdTokenWithTheSameSignatureAndRole`, `IdTokenBearerRejectionTest` |
-| device-service REST and STOMP `CONNECT` | doemefu/homelab-device-service | `azp`-rejecting validator on the auto-configured decoder → 401 (#115); also `aud` = `furchert-ch` (#124) | `DeviceAuthorizationTest.idToken_isUnauthorized` |
-| data-service `/api/netmon/**`, `/api/webanalytics/**` | doemefu/homelab-data-service | `azp`-rejecting decoder validator → 401 (doemefu/homelab-data-service#77); the scope and client allowlist still apply after it | `IdTokenRejectingValidatorTest`, `IdTokenRejectionIntegrationTest` |
+| device-service REST and STOMP `CONNECT` | doemefu/homelab-device-service | `azp`-rejecting validator on the auto-configured decoder → 401 (#115); also its own audience `https://device.furchert.ch` (#157) | `DeviceAuthorizationTest.idToken_isUnauthorized` |
+| data-service `/api/netmon/**`, `/api/webanalytics/**` | doemefu/homelab-data-service | `azp`-rejecting decoder validator → 401 (doemefu/homelab-data-service#77); the audience, scope and role checks apply as well | `IdTokenRejectingValidatorTest`, `IdTokenRejectionIntegrationTest` |
 | mcp-hub `/mcp` | doemefu/homelab-mcp-hub | `typ` must be `at+jwt`, own audience and own `client_id` (`_verify` in `src/mcp_hub/auth.py`) → 401 | `tests/unit/test_verifier.py` (the `typ` / audience / `client_id` rejection cases) |
 | club-mcp | club-assistant repository (local only; deployed by this repo, `cluster/apps/club-mcp/`) | `typ` must be `at+jwt`, exact audience, `client_id` `claude-club-mcp` (`club_mcp/auth.py`) → 401 | **Not verified** in this repository. Owner check: the club-assistant tests must include an ID-token-shaped token that is rejected |
 
