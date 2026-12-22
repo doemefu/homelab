@@ -10,7 +10,7 @@
 #   Do NOT commit real passwords in this file.
 #
 # Storage: Postgres PVC uses Longhorn (RF=2) — the default StorageClass.
-#   With 2 active nodes, one replica sits on raspi5, one on raspi4.
+#   With 2 active nodes, one replica sits on raspi5, one on an MBA node.
 #   If a node goes offline the volume degrades to RF=1 (Longhorn rebuilds on rejoin).
 #   See APPS.md "StorageClass" for details.
 #

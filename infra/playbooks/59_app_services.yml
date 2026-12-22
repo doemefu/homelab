@@ -11,9 +11,8 @@
 #   homelab_db_username:       homelab
 #   homelab_db_password:       <generated password>
 #   device_service_mqtt_password: <placeholder until MQTT auth is enabled post-M6>
+#   device_service_db_password: <openssl rand -hex 24>   # Postgres password for the device_service role (homelab#153)
 #   influxdb_admin_token:      <InfluxDB admin token (generated on first InfluxDB startup)>
-#   auth_service_grafana_client_secret:       <from Grafana → Administration → Authentication → Generic OAuth>
-#   auth_service_ha_client_secret:            <from Home Assistant → Settings → OAuth Clients>
 #   auth_service_device_service_client_secret: <choose a random secret (plain, no {noop} prefix)>
 #   auth_service_n8n_client_secret:           <choose a random secret for n8n OIDC client>
 #   auth_service_furchert_ch_client_secret:   <random secret for furchert-ch OIDC client (plain, no {noop}); auth-service gets "{noop}<value>", furchert-ch gets "<value>">
@@ -24,10 +23,10 @@
 #       auth-service receives "{noop}<value>" (prefix added by playbook)
 #       device-service receives "<value>" (plain, as OAuth2 client-secret)
 #       n8n receives "<value>" (plain, as OAuth2 client-secret)
-#   auth_service_rsa_private_key: |
-#     -----BEGIN RSA PRIVATE KEY-----
+#   auth_service_rsa_private_key: |          # PKCS#8 only; auth-service cannot read "BEGIN RSA PRIVATE KEY" (PKCS#1)
+#     -----BEGIN PRIVATE KEY-----
 #     ...
-#     -----END RSA PRIVATE KEY-----
+#     -----END PRIVATE KEY-----
 #   auth_service_rsa_public_key: |
 #     -----BEGIN PUBLIC KEY-----
 #     ...
@@ -109,12 +108,10 @@
 #       written as docker-registry Secret ghcr-pull (user ghcr_pull_username, default doemefu) in apps; the
 #       club-mcp image is a private GHCR package. Without it, no ghcr-pull is created or changed.
 #
-# One-time RSA key generation (run once, then paste output into SOPS):
-#   openssl genrsa -out /tmp/auth-rsa.pem 2048
-#   openssl rsa -in /tmp/auth-rsa.pem -pubout -out /tmp/auth-rsa-pub.pem
-#   cat /tmp/auth-rsa.pem        # → auth_service_rsa_private_key
-#   cat /tmp/auth-rsa-pub.pem    # → auth_service_rsa_public_key
-#   shred -u /tmp/auth-rsa.pem /tmp/auth-rsa-pub.pem
+# RSA key pair of auth-service (3072-bit, PKCS#8): generate and rotate it as described in the auth-service repo,
+# DEPLOYMENT.md "RSA key rotation". Do not use `openssl genrsa`: it writes PKCS#1 under LibreSSL (macOS) and
+# OpenSSL 1.x, and auth-service would not start with that key. Key and `kid` (APP_JWT_KEY_ID in auth-service)
+# change together, in this order: open the kid PR, change both key variables, run this playbook, merge the kid PR.
 #
 # Run: ansible-playbook infra/playbooks/59_app_services.yml
 
@@ -172,8 +169,6 @@
           - homelab_db_password is defined and homelab_db_password | length > 0
           - device_service_mqtt_password is defined and device_service_mqtt_password | length > 0
           - influxdb_admin_token is defined and influxdb_admin_token | length > 0
-          - auth_service_grafana_client_secret is defined and auth_service_grafana_client_secret | length > 0
-          - auth_service_ha_client_secret is defined and auth_service_ha_client_secret | length > 0
           - auth_service_device_service_client_secret is defined and auth_service_device_service_client_secret | length > 0
           - auth_service_n8n_client_secret is defined and auth_service_n8n_client_secret | length > 0
           - n8n_encryption_key is defined and n8n_encryption_key | length > 0
@@ -410,8 +405,8 @@
             namespace: "{{ apps_namespace }}"
           type: Opaque
           stringData:
-            db-username: "{{ homelab_db_username }}"
-            db-password: "{{ homelab_db_password }}"
+            db-username: device_service
+            db-password: "{{ device_service_db_password }}"
             mqtt-password: "{{ device_service_mqtt_password }}"
             influx-token: "{{ influxdb_admin_token }}"
             device-service-client-secret: "{{ auth_service_device_service_client_secret }}"
@@ -445,8 +440,6 @@
             namespace: "{{ apps_namespace }}"
           type: Opaque
           stringData:
-            grafana-client-secret: "{{ auth_service_grafana_client_secret }}"
-            ha-client-secret: "{{ auth_service_ha_client_secret }}"
             device-service-client-secret: "{noop}{{ auth_service_device_service_client_secret }}"
             n8n-client-secret-authservice: "{noop}{{ auth_service_n8n_client_secret }}"
             n8n-client-secret: "{{ auth_service_n8n_client_secret }}"
@@ -752,6 +745,91 @@
       delegate_to: localhost
       register: pg_data_service_create_db
       changed_when: "'CREATE DATABASE' in pg_data_service_create_db.stdout"
+
+    # --- device-service: dedicated PostgreSQL database + role (homelab#153) ---
+    # DB name = role name = device_service, like data_service. device-service keeps using homelabdb
+    # until device-service-secrets switches to this role — a separate change, inside a maintenance window.
+
+    - name: Device-service — assert that the dedicated DB password is set
+      ansible.builtin.assert:
+        that:
+          - device_service_db_password is defined and device_service_db_password | length > 0
+        fail_msg: >-
+          The device-service SOPS variable device_service_db_password is missing or empty.
+          Add it to infra/inventory/group_vars/all.sops.yml — see all.sops.yml.example for the command.
+      delegate_to: localhost
+
+    - name: Device-service — create PostgreSQL role (if missing)
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ apps_namespace }}"
+          - "{{ postgresql_pod }}"
+          - --
+          - sh
+          - -c
+          - >-
+            psql -U postgres -tc
+            "SELECT 1 FROM pg_roles WHERE rolname='device_service'"
+            | grep -q 1
+            || psql -U postgres -c
+            "CREATE ROLE device_service WITH LOGIN"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      delegate_to: localhost
+      register: pg_device_service_create_user
+      changed_when: "'CREATE ROLE' in pg_device_service_create_user.stdout"
+
+    - name: Device-service — set/update PostgreSQL role password
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -i
+          - -n
+          - "{{ apps_namespace }}"
+          - "{{ postgresql_pod }}"
+          - --
+          - psql
+          - -U
+          - postgres
+        stdin: |
+          SELECT format(
+            'ALTER ROLE %I WITH PASSWORD %L',
+            convert_from(decode('{{ 'device_service' | b64encode }}', 'base64'), 'UTF8'),
+            convert_from(decode('{{ device_service_db_password | b64encode }}', 'base64'), 'UTF8')
+          ) \gexec
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      no_log: true
+      delegate_to: localhost
+      # Password rotation is intentionally always enforced; SQL output is not a reliable change signal here.
+      changed_when: false
+
+    - name: Device-service — create PostgreSQL database (if missing)
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ apps_namespace }}"
+          - "{{ postgresql_pod }}"
+          - --
+          - sh
+          - -c
+          - >-
+            psql -U postgres -tc
+            "SELECT 1 FROM pg_database WHERE datname='device_service'"
+            | grep -q 1
+            || psql -U postgres -c
+            "CREATE DATABASE device_service OWNER device_service"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      delegate_to: localhost
+      register: pg_device_service_create_db
+      changed_when: "'CREATE DATABASE' in pg_device_service_create_db.stdout"
 
     - name: Data-service — create data-service-secrets (DB credentials, Cloudflare API)
       kubernetes.core.k8s:
@@ -1102,6 +1180,57 @@
       register: pg_mcp_hub_create_db
       changed_when: "'CREATE DATABASE' in pg_mcp_hub_create_db.stdout"
       when: mcp_hub_token_store_configured | bool
+
+    # #163: by default PUBLIC holds CONNECT on every database, so any login role could connect to any
+    # app database. Revoke it on the databases this playbook creates. The owning role keeps CONNECT through
+    # its owner privileges; device-service gets its own device_service database (homelab#153). The switch of
+    # device-service-secrets to it follows in a separate change inside a maintenance window, so until then
+    # device-service still writes homelabdb. Databases that do not exist yet (mcp_hub before its token
+    # store is configured) are skipped. club_assistant (54) and n8n are a follow-up (#320). Fail-closed:
+    # ON_ERROR_STOP + a single transaction, so any psql error fails the task; it also fails if a database
+    # is owned by a superuser (its app would be locked out). A restore that recreates one of these
+    # databases brings PUBLIC CONNECT back: re-run this playbook
+    # (DEPLOYMENT.md "App database CONNECT restriction (#163)").
+    - name: App databases — revoke CONNECT from PUBLIC (#163)
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -i
+          - -n
+          - "{{ apps_namespace }}"
+          - "{{ postgresql_pod }}"
+          - -c
+          - postgresql
+          - --
+          - psql
+          - -U
+          - postgres
+          - -v
+          - ON_ERROR_STOP=1
+          - --single-transaction
+          - -f
+          - "-"
+        stdin: |
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+                       WHERE d.datname IN ('homelabdb', 'litellm', 'data_service', 'device_service', 'mcp_hub') AND r.rolsuper) THEN
+              RAISE EXCEPTION 'an app database is owned by a superuser; recreate it with OWNER <app role> first (#163)';
+            END IF;
+          END
+          $$;
+          SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', d.datname)
+          FROM pg_database d
+          WHERE d.datname IN ('homelabdb', 'litellm', 'data_service', 'device_service', 'mcp_hub')
+            AND has_database_privilege('public', d.datname, 'CONNECT')
+          ORDER BY d.datname \gexec
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      delegate_to: localhost
+      register: pg_revoke_connect
+      # psql prints the command tag "REVOKE" once per executed statement; nothing when all are done.
+      changed_when: "'REVOKE' in pg_revoke_connect.stdout"
 
     - name: Mcp-hub token store — add the token-store keys to mcp-hub-secrets
       kubernetes.core.k8s:

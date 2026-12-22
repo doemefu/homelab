@@ -22,10 +22,11 @@ directly to the backing Service per the rules in 40_platform.yml.
 
 ### Node Inventory
 
+> raspi4 (Raspberry Pi 4, 192.168.1.163) was removed from the cluster on 2026-12-12; see [DEPLOYMENT.md](DEPLOYMENT.md) "Node removal: raspi4 (2026-12-12)".
+
 | Hostname | Hardware | Arch | RAM | k3s Role | IP Address |
 |----------|----------|------|-----|-----------|------------|
 | `raspi5` | Raspberry Pi 5 | arm64 | 8 GB | Control-Plane + Worker | 192.168.1.61 |
-| `raspi4` | Raspberry Pi 4 | arm64 | 4 GB | Worker | 192.168.1.163 |
 | `mba1` | MacBook Air 2020 (i5) | amd64 | 8 GB | Worker | 192.168.1.66 |
 | `mba2` | MacBook Air 2019 (i5) | amd64 | 8 GB | Worker | 192.168.1.16 |
 
@@ -37,7 +38,6 @@ directly to the backing Service per the rules in 40_platform.yml.
 | `longhorn-system` | Longhorn distributed storage | Helm (k3s) |
 | `monitoring` | Prometheus, Grafana, Alertmanager, ServiceMonitors | Ansible/Helm |
 | `apps` | Application workloads + shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM, Open WebUI) | Mixed |
-| `homeassistant` | Home Assistant | Ansible/Helm |
 | `flux-system` | Flux CD controllers | Flux (self-managed) |
 
 ---
@@ -50,7 +50,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 - **GitOps**: Flux CD (image automation for auth-service, device-service, furchert-ch, data-service, mcp-hub)
 
 ### Kubernetes Platform
-- **Distribution**: k3s v1.32.2+k3s1 (lightweight, embedded SQLite datastore on the single control plane, ServiceLB)
+- **Distribution**: k3s v1.32.13+k3s1, containerd 2.1.5 (lightweight, embedded SQLite datastore on the single control plane, ServiceLB)
 - **Ingress**: Traefik (with Cloudflare Tunnel)
 - **TLS**: cert-manager v1.17.1 with Let's Encrypt (DNS-01 challenge via Cloudflare)
 - **CNI**: Flannel (VXLAN overlay)
@@ -80,7 +80,7 @@ directly to the backing Service per the rules in 40_platform.yml.
   [DEPLOYMENT.md § data-service NM-1](DEPLOYMENT.md#data-service-nm-1-cloudflare-keys-scrape-and-alerts)
 
 ### External Access
-- **Tunnel Provider**: Cloudflare Tunnel (cloudflared v0.1.2 helm chart)
+- **Tunnel Provider**: Cloudflare Tunnel (cloudflared v0.1.2 helm chart), 2 replicas on different nodes with a PodDisruptionBudget (#322)
 - **DNS**: Cloudflare-managed domains
 
 ### Application Infrastructure (Shared Services in `apps` namespace)
@@ -89,7 +89,6 @@ directly to the backing Service per the rules in 40_platform.yml.
 - **Mosquitto**: v2.1.2-alpine MQTT broker (with mosquitto-exporter v0.6.3)
 
 ### Application Runtimes
-- **Home Assistant**: Deployed in `homeassistant` namespace with hostNetwork
 - **n8n**: v2.37.10 (workflow automation, Ansible-managed; image changes need `-e n8n_image_change_ack`, see DEPLOYMENT.md)
 - **LiteLLM**: v1.100.0 (AI gateway, OpenAI-compatible, non-root image, Ansible-managed)
 - **Open WebUI (Club Assistant)**: v0.11.4 (chat UI, Ansible-managed via `54_club_assistant.yml`, public at `club.furchert.ch`)
@@ -105,7 +104,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 | **Storage** | Longhorn as default StorageClass (RF=2), local-path as non-default fallback | `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml` |
 | **Observability** | kube-prometheus-stack, ServiceMonitors, Alertmanager→Discord, coroot-node-agent egress metrics (NM-2, spike-gated) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml`, `cluster/monitoring/coroot-node-agent/` |
 | **Shared Infrastructure** | PostgreSQL 17, InfluxDB 2, Mosquitto 2 (+ exporters) | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` |
-| **App Runtimes** | Home Assistant, n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/51_homeassistant.yml`, `52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
+| **App Runtimes** | n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
 | **App Secrets/Bootstrap** | Auth/device/n8n/litellm secrets + DB bootstrap | `infra/playbooks/59_app_services.yml` |
 | **GitOps** | Flux CD sync + image automation for auth-service/device-service/furchert-ch/data-service/mcp-hub | `cluster/flux-system/apps-sync.yaml`, `cluster/apps/{auth-service,device-service,furchert-ch,data-service,mcp-hub}` |
 | **Backup** | Restic node backups (daily 03:00) + Longhorn recurring volume snapshots (daily 02:00, retain 7, `groups: [default]`, Prometheus TSDB excluded into the `metrics` group, trimmed nightly instead — #101, #106) + manual app-data dumps and restic repository copies to the operator's Mac (#64, #91) | `infra/roles/storage/`, `infra/playbooks/10_base.yml`, `infra/playbooks/30_longhorn.yml`, `scripts/backup-app-data.sh`, `scripts/copy-restic-repo.sh` |
@@ -134,7 +133,7 @@ All external access is via Cloudflare Tunnel. Canonical hostnames are configured
 
 | URL | Purpose | Used By |
 |-----|---------|---------|
-| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | n8n SSO configuration |
+| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | OIDC clients that configure themselves from the issuer |
 | `https://auth.furchert.ch/oauth2/authorize` | Authorization endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/oauth2/token` | Token endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/userinfo` | UserInfo endpoint | LiteLLM SSO |
@@ -165,7 +164,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 |---------|------|------|-------|
 | PostgreSQL 17 | `postgresql.apps.svc.cluster.local` | 5432 | Metrics: `:9187/metrics` (postgres-exporter) |
 | InfluxDB 2 | `influxdb2.apps.svc.cluster.local` | 80 | Metrics: `/metrics` (same port; container listens on 8086) |
-| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | MQTT broker, anonymous (LAN-only) |
+| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | MQTT broker, ClusterIP (in-cluster only); broker users with passwords and per-user ACLs (homelab#122) |
 | Mosquitto Exporter | `mosquitto-metrics.apps.svc.cluster.local` | 9234 | Prometheus metrics endpoint |
 | LiteLLM | `litellm.apps.svc.cluster.local` | 4000 | AI gateway |
 | n8n | `n8n.apps.svc.cluster.local` | 80 | Workflow automation (container: 5678) |
@@ -180,11 +179,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | data-service | `data-service.apps.svc.cluster.local` | 8082 | Deployed, Flux-managed (no tunnel route) |
 | mcp-hub | `mcp-hub.apps.svc.cluster.local` | 8083 | Deployed, Flux-managed; public as `mcp.furchert.ch` |
 
-### Home Assistant
-
-| Service | Node Access | Notes |
-|---------|-------------|-------|
-| Home Assistant | `http://<node-ip>:8123` | hostNetwork, direct node port access |
+> Home Assistant was removed from the cluster on 2026-12-12 (a separate install outside the cluster replaces it).
 
 ---
 
@@ -207,12 +202,12 @@ Services available for in-cluster consumption via Kubernetes DNS.
 
 | Item | Description | Status |
 |------|-------------|--------|
-| raspi4 SSH tunnel | Cloudflare Tunnel ingress not yet configured for raspi4 | ⚠️ Open (see below) |
+| mba1/mba2 SSH tunnel | No Cloudflare Tunnel hostname for mba1/mba2; off-LAN they are reached through raspi5 as SSH jump host | ⚠️ Open (see below) |
 | Off-cluster app-data backups + restore tests | Manual app-data dumps to the operator's Mac + restic datastore fix implemented via #64 — see [DEPLOYMENT.md](DEPLOYMENT.md) "App-data backups to the operator's Mac (#64)" | ✅ Resolved (#64) — first run 2026-09-08, restore tests (a) PostgreSQL + (b) PVC archive PASS (DEPLOYMENT.md restore test log) |
 | `KubeControllerManagerDown` / `KubeSchedulerDown` / `KubeProxyDown` | Fired as permanent critical false positives since install (2026-05-16) — k3s embeds these 3 components with zero exposed scrape targets | ✅ Resolved (#68) — scrape configs + alert rule groups disabled, see [DEPLOYMENT.md § Alerting Decisions](DEPLOYMENT.md#alerting-decisions) |
 | k3s kine/SQLite compaction stall | Datastore grew to 5 GB on raspi5 (2026-09-23) after kine's online compactor stalled for ~5 days, degrading the API server | ⚠️ Mitigated, follow-ups open (#129) — offline compaction runbook + script added, see [DEPLOYMENT.md § k3s datastore (kine/SQLite) maintenance](DEPLOYMENT.md#k3s-datastore-kinesqlite-maintenance) |
 
-> **Note on raspi4 SSH**: The SSH tunnel for raspi4 (`ssh-raspi4.furchert.ch → 192.168.1.163:22`) is not yet configured in `40_platform.yml`. To add: include `- hostname: ssh-raspi4.furchert.ch, service: ssh://192.168.1.163:22` in the ingress list, then re-run `ansible-playbook infra/playbooks/40_platform.yml`.
+> **Note on worker SSH**: mba1 and mba2 have no Cloudflare Tunnel hostname; the only SSH route in `cf_ingress_body` (`infra/playbooks/40_platform.yml`) is `ssh.furchert.ch` → raspi5. Off-LAN, the other nodes are reached through raspi5 as SSH jump host, see [DEPLOYMENT.md](DEPLOYMENT.md) "Off-LAN kubectl / Ansible Access".
 
 ---
 
@@ -221,11 +216,11 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | Area | Configuration |
 |------|---------------|
 | **SSH** | Keys only, `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3` |
-| **Firewall (UFW)** | Default deny incoming; LAN-only rules for k3s, Longhorn, Node Exporter, Mosquitto ports |
+| **Firewall (UFW)** | Default deny incoming; LAN-only rules for k3s, Longhorn, Node Exporter ports |
 | **Secrets** | SOPS + age encryption; no plaintext in git; age key stored outside repo |
 | **Container Images** | No `:latest` tags anywhere; the 8 platform images (open-webui, litellm, n8n, cloudflared, pgvector, postgres-exporter, mosquitto, mosquitto-exporter) are pinned by tag **and** SHA-256 digest (`repo:tag@sha256:...`, #57) — see CONTRIBUTING.md § "Digest-Pinned Platform Images" |
 | **External Exposure** | Exclusively via Cloudflare Tunnel (no public IPs, no port forwarding) |
-| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `homeassistant`, `flux-system` |
+| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system` |
 | **Storage** | Longhorn default (RF=2), local-path non-default fallback |
 | **Access Control** | No cluster-admin ServiceAccounts in `apps` namespace |
 
@@ -253,7 +248,6 @@ infra/
     40_platform.yml           # cert-manager, Cloudflare Tunnel, Traefik
     41_monitoring.yml         # kube-prometheus-stack (Helm)
     50_apps_infra.yml         # Shared app infrastructure (PostgreSQL, InfluxDB, Mosquitto)
-    51_homeassistant.yml      # Home Assistant deployment
     52_n8n.yml                 # n8n deployment (Ansible-managed)
     53_litellm.yml            # LiteLLM deployment (Ansible-managed)
     54_club_assistant.yml     # Open WebUI / Club Assistant deployment (Ansible-managed)
@@ -309,7 +303,6 @@ cluster/
     cert-manager.yaml          # cert-manager config
     postgresql.yaml            # PostgreSQL 17 config
     influxdb2.yaml              # InfluxDB 2 config
-    home-assistant.yaml         # Home Assistant config
 
 examples/                    # Reference manifests for app deployments
   simple-deployment.yml      # Basic deployment + service template
@@ -323,7 +316,10 @@ docs/                        # Architecture and planning documents
   051-architecture-current.md # Legacy monolith architecture
   052-architecture-target.md  # Target microservices architecture
   080-mcp-hub.md              # MCP hub cross-repo contract (canonical)
-  adr/                        # ADRs (0003 MCP hub authorization; 0001/0002 in the parent workspace)
+  100-web-analytics.md        # Web analytics cross-repo contract (canonical)
+  090-disaster-recovery.md    # Rebuild order from git + backups, scenarios, RTO/RPO, gaps (draft)
+  fleet-invariants.md         # Rules every service keeps across repos (INV-LOGOUT-1: ID tokens are never bearers)
+  adr/                        # ADRs (0002 network telemetry ownership, 0003 MCP hub authorization, 0004 k3s datastore (accepted); 0001 in the parent workspace)
   plans/                      # Feature plans
   specs/                      # Architecture specifications
 

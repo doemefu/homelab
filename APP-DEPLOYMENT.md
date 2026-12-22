@@ -15,10 +15,11 @@ This document is a **hand-off guide for developers** who want to deploy their ap
 | `longhorn-system` | Longhorn storage system | Helm chart convention, no app workloads |
 | `monitoring` | Prometheus, Grafana, Alertmanager | ServiceMonitors for all namespaces live here |
 | `apps` | **Application workloads + shared app infrastructure** | Resource limits **required**; no cluster-admin ServiceAccounts |
-| `homeassistant` | Home Assistant | Dedicated namespace; hostNetwork; no public Cloudflare route by default |
 | `flux-system` | Flux CD controllers | **No application workloads** |
 
-> **Do not create namespaces outside this list** without explicit discussion.
+> **Do not create namespaces outside this list** without explicit discussion. The former `homeassistant` namespace was removed on 2026-12-12 together with the in-cluster Home Assistant.
+
+Pod Security Admission (#160): `platform`, `monitoring` and `apps` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet). Workloads in `apps` and `platform` must stay baseline-clean, e.g. no privileged containers, host namespaces, hostPath volumes or hostPorts (DEPLOYMENT.md "Pod Security Admission").
 
 **Create the `apps` namespace once before your first deployment**:
 ```bash
@@ -35,10 +36,10 @@ The following **shared services** run in the `apps` namespace and are available 
 |---------|---------------|------|-----------------|----------------|-------|
 | PostgreSQL 17 | `postgresql.apps.svc.cluster.local` | 5432 | `:9187/metrics` (sidecar) | Single replica | Password from SOPS `postgresql_password` |
 | InfluxDB 2 | `influxdb2.apps.svc.cluster.local` | 80 | `/metrics` (same port; container listens on 8086) | Token-based | Org: `homelab`, Bucket: `default`, 30d retention |
-| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | **Anonymous** (LAN-only) | Also exposed via LoadBalancer on port 1883 |
+| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | Broker user + password, per-user topic ACL (in-cluster only) | ClusterIP; not exposed on the LAN (homelab#122) |
 | mosquitto-metrics | `mosquitto-metrics.apps.svc.cluster.local` | - | `:9234/metrics` | - | Prometheus exporter for Mosquitto |
 
-> **Important**: Mosquitto is currently configured without authentication (`allow_anonymous true`) and is LAN-oriented. Do **not** expose it externally without `password_file` configuration.
+> **Important**: Mosquitto requires a broker user with a password and enforces a per-user topic ACL (homelab#122 phase 1), and it is reachable only inside the cluster (ClusterIP, phase 0). A new client needs its own broker user and ACL lines in `infra/playbooks/50_apps_infra.yml` (spec `docs/053-mqtt-device-authentication.md`); see DEPLOYMENT.md "Mosquitto broker access (homelab#122)".
 
 ---
 
@@ -160,7 +161,7 @@ spec:
 
 ### Replication Behavior
 
-With 4 nodes (raspi5, raspi4, mba1, mba2) and RF=2:
+With 3 nodes (raspi5, mba1, mba2) and RF=2:
 - Each Longhorn volume has 2 replicas on different nodes
 - If 1 node goes offline, volumes **degrade to RF=1** (still functional)
 - Longhorn **automatically rebuilds** replicas when the node rejoins
@@ -214,7 +215,6 @@ kubectl top pods -n apps
 **Check node capacity**:
 ```bash
 kubectl describe node raspi5 | grep -A 5 Allocatable
-kubectl describe node raspi4 | grep -A 5 Allocatable
 kubectl describe node mba1 | grep -A 5 Allocatable
 kubectl describe node mba2 | grep -A 5 Allocatable
 ```
@@ -227,7 +227,7 @@ kubectl describe node mba2 | grep -A 5 Allocatable
 
 | Architecture | Nodes | Role |
 |--------------|-------|------|
-| `linux/arm64` | raspi5 (8GB), raspi4 (4GB) | Control-plane + Workers |
+| `linux/arm64` | raspi5 (8GB) | Control-plane + Worker |
 | `linux/amd64` | mba1 (8GB), mba2 (8GB) | Workers |
 
 ### Image Requirements
@@ -560,11 +560,11 @@ curl -s http://localhost:8080
 1. Verify DNS CNAME is set and correct
 2. Check cloudflared pod logs show your hostname:
    ```bash
-   kubectl -n platform logs -l app=cloudflared-cloudflare-tunnel-remote | tail -20
+   kubectl -n platform logs -l pod=cloudflared --prefix | tail -20
    ```
 3. Verify the hostname is in the ingress list:
    ```bash
-   kubectl -n platform get cm cloudflared-config -o yaml
+   # no ConfigMap: the tunnel is remotely managed — routes = cf_ingress_body in infra/playbooks/40_platform.yml
    ```
 
 ---
@@ -597,7 +597,7 @@ kubectl describe pod -n apps <pod-name>
 **Look for** in Events:
 - `Insufficient cpu` or `Insufficient memory` → Resource requests exceed available capacity
 - `No nodes available that match all constraints` → NodeSelector or affinity mismatch
-- `0/4 nodes are available` → Check node conditions with `kubectl describe nodes`
+- `0/3 nodes are available` → Check node conditions with `kubectl describe nodes`
 
 **Check node capacity**:
 ```bash
@@ -647,7 +647,7 @@ docker buildx imagetools inspect <image>:<tag> | grep Platform
 2. Re-run: `ansible-playbook infra/playbooks/40_platform.yml`
 3. Check cloudflared pod restarted and shows the hostname in logs:
    ```bash
-   kubectl -n platform logs -l app=cloudflared-cloudflare-tunnel-remote | grep myapp
+   kubectl -n platform logs -l pod=cloudflared --prefix | grep myapp
    ```
 4. Verify DNS CNAME: `<hostname> -> <tunnel-id>.cfargotunnel.com` (Proxy: enabled) in Cloudflare Dashboard
 

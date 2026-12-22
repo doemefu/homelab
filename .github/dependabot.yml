@@ -4,6 +4,13 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # Wait 7 days after an upstream release before proposing a version
+    # update, so a release that is pulled or found compromised shortly after
+    # publication is less likely to reach a PR (homelab-device-service#126).
+    # Risk reduction, not a guarantee: security updates skip the cooldown,
+    # and every Dependabot PR is still reviewed before merge.
+    cooldown:
+      default-days: 7
     groups:
       codeql:
         patterns: ["github/codeql-action*"]
@@ -56,6 +63,13 @@ updates:
     directory: "/cluster/apps/litellm"
     schedule:
       interval: weekly
+    # Patch releases only. The litellm-non_root image ends with the 1.110
+    # line, whose last tag is older than the current 1.108 patches; later
+    # versions ship as berriai/litellm. A new minor is a manual migration
+    # (DEPLOYMENT.md "LiteLLM" -> "Upgrade").
+    ignore:
+      - dependency-name: "berriai/litellm-non_root"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
 
   # Only cloudflared.yaml in this directory has an `image:` key (verified
   # 2026-09-04 — none of the other 6 values files here do), so scanning

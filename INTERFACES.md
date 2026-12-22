@@ -14,7 +14,7 @@ This document defines all **integration interfaces** this infrastructure platfor
 | **Public URL Interface** | External clients, end users | Public hostnames routed via Cloudflare Tunnel | `infra/playbooks/40_platform.yml` |
 | **Internal Service Discovery** | In-cluster workloads | Kubernetes DNS: `<service>.<namespace>.svc.cluster.local` | Kubernetes Service objects |
 | **GitOps Interface (Flux)** | App repositories (auth-service, device-service, furchert-ch, data-service, mcp-hub) | Flux reconciliation from `cluster/apps/<app>/` | `cluster/apps/`, `cluster/flux-system/apps-sync.yaml` |
-| **Ansible App Interface** | Ansible-managed apps (n8n, LiteLLM, Open WebUI, Home Assistant) | Playbook-applied manifests from `cluster/apps/<app>/` (n8n, LiteLLM, Open WebUI) or Helm values from `cluster/values/` (Home Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`, `51_homeassistant.yml`, `59_app_services.yml` |
+| **Ansible App Interface** | Ansible-managed apps (n8n, LiteLLM, Open WebUI) | Playbook-applied manifests from `cluster/apps/<app>/` | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml`, `59_app_services.yml` |
 | **Storage Interface** | Stateful workloads | Longhorn default StorageClass (RF=2), local-path for ephemeral | `infra/playbooks/30_longhorn.yml` |
 | **Secrets Interface** | Workloads needing credentials | SOPS-encrypted vars → Kubernetes Secrets | `infra/inventory/group_vars/all.sops.yml`, `infra/playbooks/59_app_services.yml` |
 | **Observability Interface** | Metrics-producing workloads | ServiceMonitors in `monitoring` namespace with `release: kube-prometheus-stack` label | `infra/playbooks/50_apps_infra.yml` (reference implementation) |
@@ -30,8 +30,9 @@ This document defines all **integration interfaces** this infrastructure platfor
 | `longhorn-system` | Helm (k3s) | Longhorn components only | Any non-Longhorn workloads |
 | `monitoring` | Ansible/Helm | Prometheus, Grafana, Alertmanager, **ServiceMonitors for all namespaces**, coroot-node-agent (approved privileged + hostPID DaemonSet, NM-2) | App workloads, non-observability resources, other privileged workloads without approval |
 | `apps` | Mixed | Application workloads, shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM) | Cluster-admin ServiceAccounts, workloads without resource limits |
-| `homeassistant` | Ansible/Helm | Home Assistant only | Any non-HA workloads |
 | `flux-system` | Flux CD | Flux controllers only | Any application workloads |
+
+Pod Security Admission (#160): `platform`, `monitoring` and `apps` carry `warn` + `audit` labels for the `baseline` profile (nothing enforced yet); new workloads in `apps` and `platform` must stay baseline-clean (DEPLOYMENT.md "Pod Security Admission").
 
 > **Do not create namespaces outside this list** without explicit approval (CLAUDE.md non-negotiable).
 
@@ -48,10 +49,11 @@ All external access goes through Cloudflare Tunnel. Public hostnames are **centr
 | `ssh.furchert.ch` | `ssh://192.168.1.61:22` | SSH | raspi5 node | Cloudflare Access SSH proxy |
 | `grafana.furchert.ch` | `http://kube-prometheus-stack-grafana.monitoring.svc.cluster.local:80` | HTTP | Grafana | Dashboard UI |
 | `auth.furchert.ch` | `http://auth-service.apps.svc.cluster.local:8080` | HTTP | auth-service | JWT auth service |
-| `device.furchert.ch` | `http://device-service.apps.svc.cluster.local:8081` | HTTP | device-service | IoT device management |
+| `device.furchert.ch` | `http://device-service.apps.svc.cluster.local:8081` | HTTP | device-service | IoT device management; the REST API `/devices*` and `/schedules*` answers `404` at the tunnel (internal-only, #121); `/ws` stays public |
 | `n8n.furchert.ch` | `http://n8n.apps.svc.cluster.local:80` | HTTP | n8n | Workflow automation (container: 5678) |
 | `ai.furchert.ch` | `http://litellm.apps.svc.cluster.local:4000` | HTTP | LiteLLM | AI gateway, OpenAI-compatible |
 | `club.furchert.ch` | `http://open-webui.apps.svc.cluster.local:80` | HTTP | Open WebUI (Club Assistant) | Chat UI (container: 8080) |
+| `furchert.ch` | `http://furchert-ch.apps.svc.cluster.local:3000` | HTTP | furchert-ch | Public site and OIDC-gated `/dashboard`; `www.furchert.ch` answers `301` to the apex. Web analytics (docs/100-web-analytics.md §5): `POST /api/v` (same-origin, consent-gated collect route, no auth) and `POST /api/v/forget` (erasure route); both stay outside the Cloudflare rate-limit rule `auth-service: token and login` (DEPLOYMENT.md "Web analytics (WA-5): alerts, Cloudflare rules and owner checks") |
 | `mcp.furchert.ch` | `http://mcp-hub.apps.svc.cluster.local:8083` | HTTP | mcp-hub | MCP endpoint `/mcp` for the claude.ai custom connector (OAuth access tokens from auth-service client `claude-mcp-hub`); internal port 8084 is never routed; WAF allows only Anthropic's egress range (`docs/080-mcp-hub.md` §4.7) |
 
 ### Adding a New Public Endpoint
@@ -83,7 +85,7 @@ To expose a new service publicly via Cloudflare Tunnel:
 
 4. **Verify** the pod restarts and shows the new hostname in logs:
    ```bash
-   kubectl -n platform logs -l app=cloudflared-cloudflare-tunnel-remote | tail -20
+   kubectl -n platform logs -l pod=cloudflared --prefix | tail -20
    kubectl -n platform get pods -w
    ```
 
@@ -105,12 +107,12 @@ All services are discoverable via Kubernetes internal DNS.
 
 | Service | FQDN | Port | Metrics Port | Authentication | Notes |
 |---------|------|------|---------------|----------------|-------|
-| PostgreSQL 17 | `postgresql.apps.svc.cluster.local` | 5432 | 9187 | SOPS: `postgresql_password` | Single replica; metrics via postgres-exporter sidecar. Per-app DBs: `homelabdb` (auth/device), `litellm`, `club_assistant` (54), `data_service` (role `data_service`, schema `netmon`, created by `59_app_services.yml`), `mcp_hub` (role `mcp_hub`, schema `mcp_hub`, created by `59_app_services.yml` when the token-store variables are set, #171; excluded from the app-data dumps by design) |
+| PostgreSQL 17 | `postgresql.apps.svc.cluster.local` | 5432 | 9187 | SOPS: `postgresql_password` | Single replica; metrics via postgres-exporter sidecar. Per-app DBs: `homelabdb` (auth/device), `litellm`, `club_assistant` (54), `data_service` (role `data_service`, schema `netmon`, created by `59_app_services.yml`), `mcp_hub` (role `mcp_hub`, schema `mcp_hub`, created by `59_app_services.yml` when the token-store variables are set, #171; excluded from the app-data dumps by design). `59_app_services.yml` revokes CONNECT from PUBLIC on `homelabdb`, `litellm`, `data_service` and `mcp_hub` (#163): only the owning role (and superusers) can connect; a new app database must be added to that task |
 | InfluxDB 2 | `influxdb2.apps.svc.cluster.local` | 80 | - (same port, `/metrics`) | SOPS: `influxdb_admin_token` | Org: `homelab`, Bucket: `default`, 30d retention; container listens on 8086 |
-| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | Anonymous | LAN-only MQTT; also exposed via LoadBalancer on 1883 |
+| Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | Broker user + password, per-user topic ACL (homelab#122 phase 1; spec `docs/053-mqtt-device-authentication.md`) | ClusterIP only, in-cluster clients only (homelab#122 phase 0); no LAN exposure |
 | mosquitto-metrics | `mosquitto-metrics.apps.svc.cluster.local` | - | 9234 | - | Prometheus exporter for Mosquitto |
 | LiteLLM | `litellm.apps.svc.cluster.local` | 4000 | - | Bearer `LITELLM_MASTER_KEY` | OpenAI-compatible AI gateway |
-| n8n | `n8n.apps.svc.cluster.local` | 80 | - | OIDC via auth-service | Workflow automation platform (container: 5678) |
+| n8n | `n8n.apps.svc.cluster.local` | 80 | - | Local n8n account (no SSO in the community edition, #383) | Workflow automation platform (container: 5678) |
 
 ### Flux-Managed Services (`apps` namespace)
 
@@ -122,6 +124,8 @@ All services are discoverable via Kubernetes internal DNS.
 | data-service | `data-service.apps.svc.cluster.local` | 8082 | Analytical data plane (ADR 0002): network-telemetry read API `/api/netmon/*` (JWT with `SCOPE_netmon:read` **and** `sub` in `netmon.api.allowed-clients`, default `furchert-ch`; `ROLE_ADMIN` not accepted in v1 — 060 §7.5), cluster-internal only — no tunnel route; contract `docs/060-network-monitoring.md` |
 | mcp-hub | `mcp-hub.apps.svc.cluster.local` | 8083 (MCP), 8084 (health/metrics, internal) | Read-only mail and calendar tools for Claude; resource server for auth-service tokens (audience `https://mcp.furchert.ch/mcp`, scopes `mail:read calendar:read`); contract `docs/080-mcp-hub.md` |
 
+**data-service inbound** (NetworkPolicy `apps/data-service`, `cluster/apps/data-service/networkpolicy.yaml`, #127): TCP 8082 only from the furchert-ch pods (`app: furchert-ch`) and the kube-prometheus-stack Prometheus pods; node-local traffic (kubelet probes, `kubectl port-forward`) is always admitted. A new caller of data-service (for example the planned historical sensor API) needs this policy extended in the same change.
+
 **data-service outbound destinations** (`docs/060-network-monitoring.md` §10): `api.cloudflare.com:443`, `www.spamhaus.org:443`, `raw.githubusercontent.com:443`, `api.abuseipdb.com:443`, plus cluster-internal auth-service (:8080), Prometheus (`kube-prometheus-stack-prometheus.monitoring`:9090) and PostgreSQL (:5432). Blocklists are fetched only by data-service.
 
 **mcp-hub outbound destinations** (`docs/080-mcp-hub.md` §9.7): `imap.mail.me.com:993`, `caldav.icloud.com:443` and its `pNN-caldav.icloud.com:443` partition hosts (#170); Gmail IMAP `imap.gmail.com:993` (#172); `graph.microsoft.com:443`, `login.microsoftonline.com:443` (#171); the university's published-calendar host only if #173 uses a published calendar; cluster-internal auth-service (:8080, JWKS) and PostgreSQL (:5432, database `mcp_hub`). No NetworkPolicy yet (homelab#127).
@@ -132,7 +136,7 @@ All services are discoverable via Kubernetes internal DNS.
 |---------|------|------|----------|
 | Traefik metrics | `traefik.kube-system.svc.cluster.local` | 9101 | `kube-system` |
 | cert-manager | `cert-manager.platform.svc.cluster.local` | 9402 | `platform` |
-| cloudflared | `cloudflared-cloudflare-tunnel-remote.platform.svc.cluster.local` | - | `platform` |
+| cloudflared | no Service — Deployment `cloudflared-cloudflare-tunnel-remote` (chart `cloudflare-tunnel-remote` 0.1.2 renders only a Deployment, a Secret and a ServiceAccount; the connector only dials out) | - | `platform` |
 
 ---
 
@@ -165,6 +169,7 @@ All services are discoverable via Kubernetes internal DNS.
 - Client Secret: `LITELLM_OIDC_CLIENT_SECRET` (from `litellm-secrets`)
 - PKCE: Required (`GENERIC_CLIENT_USE_PKCE: true`)
 - Callback: `https://ai.furchert.ch/sso/callback` (via `PROXY_BASE_URL`)
+- Roles: from the userinfo claim `role` on every login — `ADMIN` → `proxy_admin`, anything else → `internal_user_viewer` (`GENERIC_ROLE_MAPPINGS_*`, DEPLOYMENT.md "SSO roles")
 
 ### Auth Service (Public: `https://auth.furchert.ch`, Internal: `http://auth-service.apps.svc.cluster.local:8080`)
 
@@ -177,11 +182,12 @@ All services are discoverable via Kubernetes internal DNS.
 | `https://auth.furchert.ch/oauth2/token` | Token endpoint |
 | `https://auth.furchert.ch/userinfo` | UserInfo endpoint |
 
+**Internal only** (#306): the tunnel answers `404` for the admin API `/api/v1/*`, the Swagger UI and the OpenAPI documents on `auth.furchert.ch`. Callers use the internal URL (furchert-ch `/dashboard/auth`, data-service login-event pull) or a `kubectl port-forward` (DEPLOYMENT.md "Internal-only paths on public hosts").
+
 **Registered OIDC Clients** (from `59_app_services.yml`):
-- `n8n` — for n8n SSO
+- `n8n` — not used: n8n has no SSO (#383)
 - `litellm` — for LiteLLM UI SSO
 - `grafana` — for Grafana SSO
-- `homeassistant` — for Home Assistant SSO
 - `device-service` — for device-service authentication
 - `furchert-ch` — for the furchert-ch `/dashboard` SSO; also `client_credentials` with scope `netmon:read` for server-side calls to data-service (auth-service migration V6)
 - `data-service` — `client_credentials` only, scope `login-events:read`, no redirect URIs; data-service pulls auth-service's login-event outbox (`GET /api/v1/login-events`, NM-4, `docs/060-network-monitoring.md` §7.6). Seeded only once `data-service-client-secret` exists (optional NM-4 keys below)
@@ -236,7 +242,7 @@ cluster/apps/<app>/
 
 ### Ansible-Managed Applications
 
-**Applications**: `n8n`, `litellm`, `homeassistant`, `open-webui` (Club Assistant)
+**Applications**: `n8n`, `litellm`, `open-webui` (Club Assistant)
 
 **Ownership Guardrails** (enforced via CLAUDE.md and CONTRIBUTING.md):
 - Do NOT add `n8n` or `litellm` to `cluster/apps/kustomization.yaml`
@@ -244,7 +250,6 @@ cluster/apps/<app>/
 - n8n and LiteLLM resources are applied via dedicated playbooks:
   - n8n: `infra/playbooks/52_n8n.yml` + `59_app_services.yml`
   - LiteLLM: `infra/playbooks/53_litellm.yml` + `59_app_services.yml`
-  - Home Assistant: `infra/playbooks/51_homeassistant.yml`
   - Open WebUI (Club Assistant): `infra/playbooks/54_club_assistant.yml` + `59_app_services.yml`
 - App secrets are provisioned via `infra/playbooks/59_app_services.yml` from SOPS variables
 
@@ -312,7 +317,6 @@ From `59_app_services.yml` (app secrets):
 - `homelab_db_username`, `homelab_db_password`
 - `device_service_mqtt_password`
 - `influxdb_admin_token`
-- `auth_service_grafana_client_secret`, `auth_service_ha_client_secret`
 - `auth_service_device_service_client_secret`, `auth_service_n8n_client_secret`
 - `furchert_ch_auth_secret`
 - `auth_service_furchert_ch_client_secret`
@@ -338,7 +342,6 @@ From `59_app_services.yml` (app secrets):
 From `50_apps_infra.yml` (shared infrastructure):
 - `postgresql_password`
 - `influxdb_admin_password`, `influxdb_admin_token`
-- `sentry_dsn`
 
 From `41_monitoring.yml` (observability):
 - `grafana_admin_password`
@@ -411,7 +414,7 @@ spec:
 
 ### Replication Notes
 
-With 4 nodes (raspi5, raspi4, mba1, mba2) and RF=2:
+With 3 nodes (raspi5, mba1, mba2) and RF=2:
 - Each Longhorn volume has 2 replicas on different nodes
 - If 1 node goes offline, volumes degrade to RF=1 (still functional)
 - Longhorn automatically rebuilds replicas when the node rejoins
@@ -495,10 +498,13 @@ data-service's egress collector (`docs/060` §4.6). Alerts: `NetmonNewExternalDe
 
 | Target | ServiceMonitor | Port / path | Alert rules | Source |
 |--------|----------------|-------------|-------------|--------|
+| mcp-hub (`apps`) | `monitoring/mcp-hub` (job `mcp-hub`) | `internal` (8084) `/metrics`, 30 s, no auth; never the public port 8083 | `homelab-mcp-hub` group: `McpHubAccountAuthExpired` (30 min), `McpHubDown` (10 min); families and label enums in `docs/080-mcp-hub.md` §9.7 | ServiceMonitor in `41_monitoring.yml`; rules in `additionalPrometheusRulesMap.homelab-mcp-hub` (#178) |
 | cert-manager controller (`platform`) | `monitoring/cert-manager` (job `cert-manager`, `honorLabels`) | `tcp-prometheus-servicemonitor` (9402) `/metrics`, 60 s | `homelab-platform` group: `CertManagerCertificateExpiringSoon` (< 14 d), `CertManagerCertificateNotReady`, `CertManagerDown` | ServiceMonitor in `41_monitoring.yml`; rules in `additionalPrometheusRulesMap.homelab-platform` (#284) |
 | Flux objects (`flux-system`) | none: kube-state-metrics custom-resource-state (`kube-state-metrics.customResourceState`) | `gotk_resource_info{namespace, name, customresource_kind, ready, suspended}`, one series per Kustomization, GitRepository, OCIRepository, HelmRepository, HelmRelease, ImageRepository, ImagePolicy, ImageUpdateAutomation | `FluxReconciliationFailed`, `FluxResourceMetricsMissing` | `cluster/values/kube-prometheus-stack.yaml` (#284) |
-| Workloads in `apps`, `platform`, `flux-system` | none: kube-state-metrics | `kube_deployment_*`, `kube_statefulset_*` | `WorkloadUnavailable` (0 available/ready while spec > 0, 5 min), `WorkloadMissing` (named Deployments/StatefulSets absent, 15 min). **Contract:** the names in `WorkloadMissing` (auth-service, device-service, furchert-ch, data-service, mcp-hub, litellm, n8n, open-webui, mosquitto, cloudflared-cloudflare-tunnel-remote, postgresql, influxdb2, and the Flux controllers source-, kustomize-, helm-, notification-, image-reflector- and image-automation-controller in `flux-system`) must follow a rename in the owning repo, playbook or Flux bundle | `additionalPrometheusRulesMap.homelab-platform` (#284) |
-| data-service (`apps`) | `monitoring/data-service` (job `data-service`) | `http` (8082) `/actuator/prometheus`, 30 s, no auth | `homelab-netmon` group: `NetmonCollectorStale` (per collector on `netmon_collector_last_success_timestamp_seconds{collector}`; thresholds 26h daily / 3h hourly / 90m lan+reputation / 15m all others; NaN = never succeeded once the pod is older than the threshold), `NetmonDataServiceDown` (`up == 0` or absent, 10 min) | ServiceMonitor in `41_monitoring.yml`; rules in `cluster/values/kube-prometheus-stack.yaml` `additionalPrometheusRulesMap.homelab-netmon` (NM-1 only; NM-3 uses `homelab-netmon-node` (PR #132), NM-2 uses `homelab-netmon-egress` (PR #133), backups use `homelab-backups` (PR #109)) — `docs/060-network-monitoring.md` §4.1, §7.1 |
+| Workloads in `apps`, `platform`, `flux-system` | none: kube-state-metrics | `kube_deployment_*`, `kube_statefulset_*` | `WorkloadUnavailable` (0 available/ready while spec > 0, 5 min), `WorkloadMissing` (named Deployments/StatefulSets absent, 15 min), `WorkloadScaledToZero` (spec 0 for 1 h; deliberate zeros such as kill switch L3 fire it, #362). **Contract:** the names in `WorkloadMissing` (auth-service, device-service, furchert-ch, data-service, mcp-hub, litellm, n8n, open-webui, mosquitto, cloudflared-cloudflare-tunnel-remote, postgresql, influxdb2, and the Flux controllers source-, kustomize-, helm-, notification-, image-reflector- and image-automation-controller in `flux-system`) must follow a rename in the owning repo, playbook or Flux bundle | `additionalPrometheusRulesMap.homelab-platform` (#284) |
+| PersistentVolumeClaims (all namespaces) | none: kube-state-metrics | `kube_persistentvolumeclaim_resource_requests_storage_bytes`, `kube_persistentvolumeclaim_info` (`volumename`), `kube_persistentvolume_capacity_bytes`, `kube_persistentvolumeclaim_status_condition` (label `condition`, experimental in KSM v2.14) | `PersistentVolumeClaimResizeStuck` (request above the bound PV capacity or a resize condition, 15 min) | `additionalPrometheusRulesMap.homelab-platform` (#362) |
+| device-service (`apps`) | `monitoring/device-service` (job `device-service`) | `metrics` (8084) `/actuator/prometheus`, 30 s, no auth; never the public port 8081 | none of its own; the chart's `TargetDown` covers a failed scrape. Custom metrics: `device_mqtt_connected`, `device_influx_write_failures_total` | ServiceMonitor in `41_monitoring.yml` (homelab-device-service#68) |
+| data-service (`apps`) | `monitoring/data-service` (job `data-service`) | `http` (8082) `/actuator/prometheus`, 30 s, no auth | `homelab-netmon` group (and, for web analytics, the `homelab-webanalytics` group: `WebAnalyticsIngestSpike`, `WebAnalyticsRejectRatioHigh`, `WebAnalyticsSecondLineRejects`; docs/100-web-analytics.md §7.9): `NetmonCollectorStale` (per collector on `netmon_collector_last_success_timestamp_seconds{collector}`; thresholds 26h daily / 3h hourly / 90m lan+reputation / 15m all others; NaN = never succeeded once the pod is older than the threshold), `NetmonDataServiceDown` (`up == 0` or absent, 10 min) | ServiceMonitor in `41_monitoring.yml`; rules in `cluster/values/kube-prometheus-stack.yaml` `additionalPrometheusRulesMap.homelab-netmon` (NM-1 only; NM-3 uses `homelab-netmon-node` (PR #132), NM-2 uses `homelab-netmon-egress` (PR #133), backups use `homelab-backups` (PR #109)) — `docs/060-network-monitoring.md` §4.1, §7.1 |
 
 **node-exporter textfile collector (#92)**
 
@@ -510,8 +516,10 @@ as a normal node-exporter series.
 
 | Producer | File | Metrics |
 |----------|------|---------|
-| `homelab-backup.sh` on raspi5 (`infra/roles/storage`) | `homelab-backup.prom` | `homelab_backup_exit_code`, `homelab_backup_duration_seconds`, `homelab_backup_last_success_timestamp_seconds` |
+| `homelab-backup.sh` on raspi5 (`infra/roles/storage`) | `homelab-backup.prom` | `homelab_backup_exit_code`, `homelab_backup_duration_seconds`, `homelab_backup_last_success_timestamp_seconds`, `homelab_backup_integrity_check_failed` (1 = a nightly `restic check` failed and was not cleared, #301) |
+| `homelab-backup-mark` on raspi5 (`infra/roles/storage`), called over SSH by `scripts/backup-app-data.sh` and `scripts/copy-restic-repo.sh` | `homelab-backup-offnode.prom` | `homelab_backup_offnode_last_success_timestamp_seconds{kind="app-data"\|"restic-copy"}` (node clock, 0 = never, #301) |
 | `homelab-netmon-collect` on every node (`infra/roles/netmon_node`) | `homelab_netmon.prom` | see "Node textfile metrics (NM-3)" below |
+| `homelab-overlay-check` on mba1 and mba2 (`infra/roles/mac_tweaks`) | `homelab_overlay.prom` | label `node`: `homelab_overlay_up` (0 = no pod network, `NodeOverlayDown`), `homelab_overlay_heal_restarts_total` (since boot, `NodeOverlayHealed`), `homelab_overlay_heal_exhausted` (1 = down and the daily restart limit is reached), `homelab_overlay_last_run_timestamp_seconds` (`NodeOverlayCheckStale`) (#412) |
 
 Write the file atomically (temp file in the same directory, then `mv`); a partially written file
 makes node-exporter discard the whole directory and set `node_textfile_scrape_error=1`.
@@ -529,6 +537,7 @@ makes node-exporter discard the whole directory and set `node_textfile_scrape_er
 | `homelab_netmon_last_success_timestamp_seconds` | `node` | staleness (`NetmonNodeScriptStale`) |
 | `homelab_netmon_truncated_series` | `node`, `metric` | cap overflow (`NetmonSeriesTruncated`) |
 | `homelab_k3s_state_db_bytes` | `node` (raspi5 only) | kine `state.db` + WAL bytes (`K3sDatastoreLarge` > 500 MB, `K3sDatastoreSizeMissing`); not read by data-service (#150) |
+| `homelab_k3s_kine_compaction_lag_revisions` | `node` (raspi5 only) | kine `MAX(id) - compact_rev_key`, read-only SQLite read (`K3sKineCompactionLagging` > 50k for 2 h, `K3sKineCompactionLagMissing`); not read by data-service (#129) |
 
 `src_ip` is a LAN IP verbatim, the literal `10.42.0.0/16` for pod IPs, a public IP verbatim (UFW/sshd only) or `other`. The `node` label is the Ansible inventory hostname; node-exporter's ServiceMonitor keeps it (`honorLabels: true`).
 
@@ -552,7 +561,7 @@ All incoming connections are **denied by default**. Only LAN-originating traffic
 | 2379-2380 | TCP | etcd | LAN only | Control-Plane only |
 | 9100 | TCP | Node Exporter | LAN only | Prometheus scraping |
 | 9500-9502 | TCP | Longhorn | LAN only | Storage replication |
-| 1883 | TCP | Mosquitto MQTT | LAN only | MQTT broker (LoadBalancer) |
+| 1883 | TCP | Mosquitto MQTT | In-cluster only | MQTT broker (ClusterIP; no UFW rule, no LoadBalancer since homelab#122 phase 0) |
 
 **Internal Cluster Ports** (no UFW entry needed — reachable via CNI):
 - 9101 (Traefik metrics)
@@ -573,7 +582,7 @@ All incoming connections are **denied by default**. Only LAN-originating traffic
 
 | Architecture | Nodes | Role |
 |--------------|-------|------|
-| `linux/arm64` | raspi5, raspi4 | Control-plane + Workers |
+| `linux/arm64` | raspi5 | Control-plane + Worker |
 | `linux/amd64` | mba1, mba2 | Workers |
 
 ### Image Requirements
@@ -635,7 +644,7 @@ affinity:
 
 ### Baseline Resource Template
 
-For ARM64 Pi hardware (raspi5: 8GB, raspi4: 4GB):
+For ARM64 Pi hardware (raspi5: 8GB):
 
 ```yaml
 resources:

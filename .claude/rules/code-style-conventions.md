@@ -22,7 +22,7 @@ paths:
 - Every Ansible role **must be idempotent** — running a playbook twice must produce zero changes on the second run.
 
 ### Kubernetes / Helm
-- Namespaces in use: platform, monitoring, apps, longhorn-system, flux-system, homeassistant (allowlist: `policy/kubernetes/namespace-allowlist.rego`). Do not add new ones without discussion. No cross-namespace dependencies from `apps`.
+- Namespaces in use: platform, monitoring, apps, longhorn-system, flux-system (allowlist: `policy/kubernetes/namespace-allowlist.rego`). Do not add new ones without discussion. No cross-namespace dependencies from `apps`.
 - All Helm values in `cluster/values/<chart-name>.yaml`, not inline in playbooks.
 - Resource limits required for all workloads in `apps` namespace.
 - No `cluster-admin` for app ServiceAccounts.

@@ -10,13 +10,19 @@ Before starting any deployment or upgrade, verify:
 
 ### Infrastructure Requirements
 
-- [ ] All 4 nodes reachable per `infra/inventory/hosts.yml`:
+- [ ] All 3 nodes reachable per `infra/inventory/hosts.yml`:
   - `raspi5` (192.168.1.61) — Control-Plane + Worker
-  - `raspi4` (192.168.1.163) — Worker
   - `mba1` (192.168.1.66) — Worker
   - `mba2` (192.168.1.16) — Worker
 - [ ] Stable IPs (static or DHCP-reserved)
 - [ ] LAN connectivity between all nodes
+
+> **Node removal: raspi4 (2026-12-12).** `raspi4` (Raspberry Pi 4, 192.168.1.163) left the cluster
+> on 2026-12-12: its Longhorn replicas were evicted, the node was drained and deleted, and the k3s
+> agent was uninstalled. Reason: the Pi is repurposed for an external Home Assistant install. The
+> cluster is now `raspi5` (control plane, arm64) plus `mba1` and `mba2` (amd64 workers). The
+> operator's local `infra/inventory/hosts.yml` (gitignored) must drop `raspi4` too. Older sections
+> below that mention raspi4 are dated records of the four-node period.
 
 ### Local Tooling
 
@@ -75,10 +81,10 @@ ansible-playbook infra/playbooks/50_apps_infra.yml
 ansible-playbook infra/playbooks/59_app_services.yml
 
 # 8) App runtimes (depend on secrets and DB created by 59)
-ansible-playbook infra/playbooks/51_homeassistant.yml
 ansible-playbook infra/playbooks/52_n8n.yml
 ansible-playbook infra/playbooks/53_litellm.yml
 ansible-playbook infra/playbooks/54_club_assistant.yml
+ansible-playbook infra/playbooks/55_club_mcp.yml
 
 # 9) Re-apply platform playbook to ensure Cloudflare Tunnel has all routes
 ansible-playbook infra/playbooks/40_platform.yml
@@ -125,11 +131,10 @@ kubectl get ns
 | Namespace | Expected Pods | Status |
 |-----------|---------------|--------|
 | `kube-system` | traefik, coredns, metrics-server, svclb-* | Running |
-| `platform` | cert-manager (3x), cloudflared | Running |
+| `platform` | cert-manager (3x), cloudflared (2x, on different nodes) | Running |
 | `longhorn-system` | longhorn-manager (2x), longhorn-ui (2x), csi-*, engine-image, instance-manager | Running |
 | `monitoring` | prometheus-*, grafana-*, alertmanager-*, kube-state-metrics-*, node-exporter-*, coroot-node-agent-* (only on gated nodes — see "coroot-node-agent (NM-2)") | Running |
 | `apps` | postgresql-0, influxdb2-0, mosquitto-*, auth-service-*, device-service-*, furchert-ch-*, data-service-*, mcp-hub-*, n8n-*, litellm-*, open-webui-* | Running |
-| `homeassistant` | home-assistant-0 | Running |
 | `flux-system` | source-controller, kustomize-controller, helm-controller, notification-controller, image-reflector-controller, image-automation-controller | Running |
 
 ---
@@ -140,35 +145,88 @@ kubectl get ns
 
 #### Version Pin
 
-Set in `infra/roles/k3s/defaults/main.yml`:
+Set in `infra/roles/k3s/defaults/main.yml`, together with the sha256 of both binaries (#158 — the
+download task fails if the file does not match):
 ```yaml
-k3s_version: "v1.32.2+k3s1"
+k3s_version: "v1.32.13+k3s1"
+k3s_binary_sha256:
+  aarch64: "66b5f999..."   # line "k3s-arm64" of the release asset sha256sum-arm64.txt
+  x86_64: "4aaf9825..."    # line "k3s" of the release asset sha256sum-amd64.txt
 ```
+
+On every bump, copy both hashes from the release assets of the new tag (for example
+`curl -sSL https://github.com/k3s-io/k3s/releases/download/v1.32.13%2Bk3s1/sha256sum-arm64.txt`)
+and update them in the same commit as `k3s_version`. On a minor bump, also raise the Pod Security
+Admission `-version` labels (see "Pod Security Admission (#160)").
 
 #### Upgrade Procedure
 
-1. Read [k3s Changelog](https://github.com/k3s-io/k3s/releases) for breaking changes
-2. Verify monitoring is green: `kubectl get nodes` — all Ready
-3. Verify Longhorn volumes healthy: `kubectl get -n longhorn-system volumes`
+For a minor upgrade, start with the gates in "Platform Upgrade Train (#285)" below.
 
-**Upgrade one node at a time**:
+Patch upgrades within one minor are done in place, without draining: `k3s.service` and
+`k3s-agent.service` use `KillMode=process`, so containers keep running while k3s restarts. Draining
+would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui)
+between nodes for no benefit.
+
+1. Read the [k3s release notes](https://github.com/k3s-io/k3s/releases) of every release in between,
+   especially the embedded component table (kine, containerd, Traefik chart, CoreDNS) — e.g. the
+   Traefik chart 39 shipped with v1.32.13 needed the `ports.web.http.redirections` key in
+   `40_platform.yml`.
+2. Verify: all nodes Ready, no unhealthy pods, all Longhorn volumes `healthy`, no stale Longhorn engine
+   (the check in "Stale engines after an iscsid restart (#362)" prints `ok` everywhere; refresh `STALE`
+   engines first), kine small (see
+   "Read-only diagnostics" below), no Longhorn snapshot (02:00), restic (03:00) or metrics trim (05:00)
+   running in the next hour, and two cloudflared replicas Ready on two different nodes
+   (`kubectl -n platform get pods -l pod=cloudflared -o wide`, see "Cloudflare Tunnel → Replicas and
+   placement"). That last check is what makes a node restart safe off-LAN: `ssh.furchert.ch` runs
+   through cloudflared, and while k3s on a node is down nothing restarts a crashed pod there. Off-LAN,
+   use the SSH jump config ("Off-LAN kubectl / Ansible Access") and judge every step on the nodes, not
+   through the port-forward: `sudo k3s kubectl …` on raspi5 (the agents have no admin kubeconfig), and
+   `systemctl is-active k3s` (raspi5) or `systemctl is-active k3s-agent` (agents) on the node being
+   upgraded.
+3. Keep the previous binary on every node before touching it:
+   `ssh ansible@<ip> 'sudo cp -a /usr/local/bin/k3s /usr/local/bin/k3s-<old-version>'`.
+4. raspi5 first, then the agents one at a time (mba1, mba2), each with a `--check` run first.
+   Use `--check` without `--diff` for this playbook (see "Join token and admin kubeconfig").
 
 ```bash
-# Control-Plane first (raspi5)
-kubectl drain raspi5 --ignore-daemonsets --delete-emptydir-data
-ansible-playbook infra/playbooks/20_k3s.yml -l raspi5
-kubectl uncordon raspi5
-kubectl get nodes -w  # Wait for Ready
-
-# Then workers (one at a time)
-for NODE in raspi4 mba1 mba2; do
-  kubectl drain $NODE --ignore-daemonsets --delete-emptydir-data
-  ansible-playbook infra/playbooks/20_k3s.yml -l $NODE
-  kubectl uncordon $NODE
-  kubectl get nodes -w  # Wait for Ready before next
-  sleep 30
-done
+ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5 --check
+ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5
+kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2 min
+# then the same two commands with --limit mba1, mba2 — one node at a time, wait for Ready
 ```
+
+5. When the bundled Traefik chart changes (it does with v1.32.13), apply the Traefik values right after
+   raspi5 — until then `helm-install-traefik` fails the new chart's schema check and the old Traefik
+   keeps running:
+   `ansible-playbook infra/playbooks/40_platform.yml --start-at-task "Traefik HelmChartConfig — HTTP zu HTTPS Redirect + Metrics"`,
+   then `kubectl -n kube-system get job helm-install-traefik` (1/1) and `curl -s -o /dev/null -w '%{http_code}' http://192.168.1.61/` (301).
+6. While the #102 graceful-shutdown rollout is not live on the Macs, add
+   `-e '{"k3s_graceful_shutdown_enabled": false}'` to the mba1/mba2 runs (JSON form — a `key=false` extra
+   var is the string `"false"` and breaks the boolean condition).
+7. After each apply, confirm the node really runs the new binary (`kubectl get nodes` VERSION equals
+   `k3s --version` on the node). A run that dies after a changed task loses its handlers, and a re-run
+   no longer sees a change — restart k3s/k3s-agent by hand in that case.
+8. After the last node, re-run the NetworkPolicy checks #2, #4 and #5 of "data-service NetworkPolicy
+   (#127)" (the upgrade replaces the embedded policy controller).
+9. After the last node, and after any apt run in the same window, run the stale-engine check of "Stale
+   engines after an iscsid restart (#362)" again. The k3s restart itself does not invalidate Longhorn
+   engines; an `iscsid` restart does (needrestart after an apt upgrade, an `open-iscsi` package upgrade).
+
+The lost-pod-network bug of the MacBook nodes (#412) is fixed upstream only in v1.35.11, v1.36.7 and
+v1.37.3 or later. An upgrade to v1.33 or v1.34 does not fix it: keep the self-heal ("Pod network lost
+on a MacBook node (#412)").
+
+**Rollback** (per node, the unit flags work with the previous patch release too):
+
+```bash
+ssh ansible@<ip> 'sudo systemd-run --unit=k3s-rollback --collect /bin/sh -c \
+  "install -m 0755 /usr/local/bin/k3s-<old-version> /usr/local/bin/k3s && systemctl restart k3s --no-block"'
+# agents: systemctl restart k3s-agent --no-block
+```
+
+Delete the kept binaries after 24 h of stable operation. A rollback of raspi5 also rolls back the
+bundled Traefik chart; re-apply the matching HelmChartConfig values from the old `40_platform.yml`.
 
 #### Check Current Version
 
@@ -182,15 +240,80 @@ After major k3s upgrades, verify service templates against current k3s documenta
 - `infra/roles/k3s/templates/k3s-server.service.j2` (control-plane)
 - `infra/roles/k3s/templates/k3s-agent.service.j2` (workers)
 
+#### Join token and admin kubeconfig (#156)
+
+- The cluster join token is written to `/etc/rancher/k3s/cluster-token` (root, `0600`) on every node
+  and passed with `--token-file`; the systemd units (mode `0644`) no longer contain it. The token-file
+  task, both unit templates and the kubeconfig fetch in `20_k3s.yml` run with `no_log`/`diff: false`,
+  because the pre-#156 units embedded the token and a `--diff` of that migration would print it.
+  Still prefer `--check` without `--diff` for `20_k3s.yml`.
+- The admin kubeconfig `/etc/rancher/k3s/k3s.yaml` on raspi5 is `0600` (`--write-kubeconfig-mode`);
+  on the node use `sudo k3s kubectl`. The operator's copy `~/.kube/homelab.yaml` is unaffected — the
+  playbook still fetches it (now with `become`).
+
+#### API audit log (#158)
+
+The kube-apiserver on raspi5 writes an audit log to `/var/log/k3s-audit/audit.log`; the policy is
+`/etc/rancher/k3s/audit-policy.yaml` (template `infra/roles/k3s/templates/audit-policy.yaml.j2`).
+
+- **Content:** level `Metadata` at most — who did what to which object, never request or response
+  bodies. Logged: every access to Secrets and service-account tokens except reads by kubelets
+  (`system:nodes`); exec/attach/port-forward/proxy (already when the session opens) and
+  container log reads; all writes. Dropped: leases, events, token/access reviews, status heartbeats,
+  kubelet reads, all other reads, non-resource URLs (health, metrics, discovery).
+- **Retention:** the apiserver rotates the file at 20 MB and keeps up to 20 gzip-compressed backups for
+  at most 7 days (`k3s_audit_log_maxsize`, `_maxbackup`, `_maxage`). Measured in November 2026 (#340):
+  about 2 MB/h, so one rotation in about 10 h and about 1.25 MB per backup. 20 backups cover about 8 days,
+  so the 7-day limit decides, and the directory stays below about 45 MB on the SD card. Check with
+  `sudo ls -la /var/log/k3s-audit/`. Raise `_maxbackup` only if there are 20 backups and the oldest one is
+  younger than 7 days; applying it restarts the k3s server.
+  `--audit-log-mode=batch` keeps the writes out of the request path.
+- **Read:** `ssh ansible@192.168.1.61 "sudo tail -n 20 /var/log/k3s-audit/audit.log | jq -c '{user: .user.username, verb, uri: .requestURI, code: .responseStatus.code}'"`
+- **Disable** (rollback): `ansible-playbook infra/playbooks/20_k3s.yml --limit raspi5 -e '{"k3s_audit_log_enabled": false}'`
+  (restarts k3s on raspi5).
+
+#### Pod Security Admission (#160)
+
+The four namespaces created by the playbooks carry Pod Security Admission labels for the `baseline`
+profile in `warn` and `audit` mode. Nothing is enforced yet.
+
+| Namespace | Set by | Labels | Workloads that violate baseline (2026-11-03, offline check of the pinned charts and manifests) |
+|---|---|---|---|
+| `apps` | `50_apps_infra.yml` | warn + audit `baseline`, `v1.32` | none |
+| `platform` | `40_platform.yml` | warn + audit `baseline`, `v1.32` | none |
+| `monitoring` | `41_monitoring.yml` | warn + audit `baseline`, `v1.32` | `kube-prometheus-stack-prometheus-node-exporter` (hostNetwork, hostPID, hostPath, hostPort 9100); `coroot-node-agent` (privileged, hostPID, hostPath; approved, NM-2) |
+
+- **Effect:** admission never rejects a pod. `warn` returns a warning when a workload is created or
+  updated, so existing pods are not re-evaluated. `audit` adds a `pod-security.kubernetes.io/audit-violations`
+  annotation to that request's audit event (the API audit log above) and counts it in
+  `pod_security_evaluations_total{mode="audit"}`.
+- **Live check (read-only; also the gate before any `enforce` label):**
+  `kubectl label --dry-run=server --overwrite ns <namespace> pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/enforce-version=v1.32`
+  lists the running pods that `enforce=baseline` would reject. Audit log over the current and the rotated
+  (gzipped) files (about 7 days; the directory is root-only, `jq` runs locally):
+  `ssh ansible@192.168.1.61 "sudo sh -c 'gzip -cdf /var/log/k3s-audit/audit*'" | jq -c 'select(.annotations["pod-security.kubernetes.io/audit-violations"]) | {ns: .objectRef.namespace, res: .objectRef.resource, verb, name: .objectRef.name, v: .annotations["pod-security.kubernetes.io/audit-violations"]}'`
+  Expected entries: Flux/Helm updates of the known violators (coroot-node-agent, node-exporter).
+- **Next steps (#160):** `apps` and `platform` can get `enforce: baseline` after a clean audit
+  period. For `monitoring`, either set `enforce: privileged` explicitly or move the
+  violators out first. `restricted` comes later, per workload. Every new workload in `apps` and
+  `platform` has to stay baseline-clean.
+- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks. Raise them
+  (and the `enforce-version` in the live check) with the next k3s minor upgrade.
+- **Rollback:** a revert does not remove labels, because the playbooks patch namespaces with a merge.
+  Run `kubectl label ns apps platform monitoring pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
+
 #### k3s datastore (kine/SQLite) maintenance
 
 k3s's embedded datastore is [kine](https://github.com/k3s-io/kine) on SQLite
 (`/var/lib/rancher/k3s/server/db/state.db`, control-plane node only — raspi5). kine's online
 compactor runs every 5 minutes, with a 5 second per-batch `DELETE` timeout and a 1,000-row batch
 size (`compactInterval`, `compactTimeout`, `compactBatchSize` in
-`pkg/logstructured/sqllog/sql.go`, kine v0.13.9 — none of these are tunable via k3s flags). On a
+`pkg/logstructured/sqllog/sql.go`, kine v0.13.9 — none of these are tunable via k3s flags; since
+k3s v1.32.13 (kine v0.14.12) k3s starts kine with `--compact-interval=0s`, so the kube-apiserver
+drives the same compaction through its own `--etcd-compaction-interval`, default 5 min). On a
 large enough backlog, a batch can exceed the 5 second timeout; Go's `database/sql` rolls that
-transaction back, and the compactor stalls permanently instead of retrying — the datastore keeps
+transaction back, and (with kine v0.13.9, k3s up to v1.32.2) the compactor stalls permanently instead
+of retrying — the datastore keeps
 growing and query latency keeps degrading until someone intervenes by hand. This happened on
 raspi5 on 2026-09-23 (homelab#129): compaction had silently stalled for ~5 days, `state.db` grew
 to 5.02 GB / 1.49M rows, and the cluster degraded. Details, full timeline and root-cause analysis
@@ -225,9 +348,20 @@ Healthy after an offline compaction: ≈ 30-90 MB (2026-10-28 00:31: `state.db` 
 alert gives roughly a day of lead time before the symptoms above. When it fires, run the
 read-only diagnostics below and then the offline compaction. SQLite never shrinks a file without
 `VACUUM`, so the alert keeps firing even after the online compactor catches up on its own — only
-the offline compaction (which ends with `VACUUM`) clears it; silencing it is not a fix. The
-compaction lag (`max_id - compact_rev`) is not exported; it needs a read of the live datastore
-(out of scope for #150).
+the offline compaction (which ends with `VACUUM`) clears it; silencing it is not a fix.
+
+**Compaction lag (#129).** The same script also writes
+`homelab_k3s_kine_compaction_lag_revisions{node="raspi5"}` = `MAX(id)` minus `compact_rev_key`, the
+values of the read-only diagnostics below, read with one SQLite statement over a read-only
+connection (`mode=ro`, `query_only`, 1 s busy timeout; the unit sees the directory read-only through
+`ProtectSystem=strict`). Healthy: about 1-3k (kine keeps 1000 revisions plus 5-10 min of churn
+between compactions). The lag passes 50k about 4-6 h into a stall (later once the Flux lease churn
+is reduced), and `K3sKineCompactionLagging` fires after it stayed above 50k for 2 h, so about
+6-8 h into a stall and well before the file reaches 500 MB.
+`K3sKineCompactionLagMissing` fires when the size gauge is reported but the lag is not for 1 h:
+`journalctl -u homelab-netmon -n 20` shows `k3s kine lag skipped: <error>`. Expected skips: k3s
+stopped cleanly (no `-wal`/`-shm` to open read-only) and a damaged or locked database; the LAN
+metrics and the size gauge keep flowing either way.
 
 A missing or unreadable `state.db` skips only this gauge (warning `k3s state db skipped: …` in
 `journalctl -u homelab-netmon`); the LAN metrics keep flowing. The missing series fires
@@ -237,7 +371,8 @@ scraped.
 
 Rollout (owner; playbook runs need a go). The collector script changes on every node, so roll
 `netmon_node` out to all nodes (no `-l`); only raspi5's unit file changes. Run `10_base.yml` before
-`41_monitoring.yml`, otherwise `K3sDatastoreSizeMissing` fires after 1 h.
+`41_monitoring.yml`, otherwise `K3sDatastoreSizeMissing` (or, for the #129 lag gauge,
+`K3sKineCompactionLagMissing`) fires after 1 h.
 
 ```bash
 # Off-LAN: prefix with ANSIBLE_SSH_ARGS=… (see "Off-LAN kubectl / Ansible Access").
@@ -251,12 +386,12 @@ ansible-playbook infra/playbooks/41_monitoring.yml                  # alert rule
 Verify:
 
 ```bash
-ssh raspi5 "grep homelab_k3s_state_db_bytes /var/lib/node_exporter/textfile_collector/homelab_netmon.prom"
+ssh raspi5 "grep -E 'homelab_k3s_(state_db_bytes|kine_compaction_lag_revisions)' /var/lib/node_exporter/textfile_collector/homelab_netmon.prom"
 ssh raspi5 "sudo ls -la /var/lib/rancher/k3s/server/db/"     # state.db + state.db-wal ≈ the gauge
-kubectl -n monitoring get prometheusrule -o yaml | grep -cE 'K3sDatastore(Large|SizeMissing)'  # expect 2
+kubectl -n monitoring get prometheusrule -o yaml | grep -cE 'alert: (K3sDatastore(Large|SizeMissing)|K3sKineCompactionLag(ging|Missing))$'  # expect 4
 ```
 
-Rollback: `git revert` the #150 commits, then re-run
+Rollback: `git revert` the #150 (or #129 lag) commits, then re-run
 `ansible-playbook infra/playbooks/10_base.yml --tags netmon_node` and
 `ansible-playbook infra/playbooks/41_monitoring.yml`.
 
@@ -283,7 +418,8 @@ sudo ls -la /var/lib/rancher/k3s/server/db/
 journalctl -u k3s --since '1 hour ago' --no-pager | grep -c 'Slow SQL'
 
 # has the online compactor made progress recently? silence across several 5-min windows
-# means it has stalled
+# means it has stalled — or that there was nothing to compact: confirm with the compact_rev
+# query above (it must move forward between two runs ~10 min apart)
 journalctl -u k3s --since '30 min ago' --no-pager | grep -E 'COMPACT compacted|Compact failed'
 
 # k3s restart count and current state
@@ -347,6 +483,13 @@ sudo /tmp/kine-offline-compact.sh             # full run: stop / backup / compac
                                                # confirms before each stage
 ```
 
+`homelab-netmon` keeps running during the offline compaction: its once-a-minute lag read is a
+read-only statement of about 0.1 ms, and while k3s is stopped it either reads the current value or
+logs `k3s kine lag skipped` (#129). If the script's WAL checkpoint ever reports busy, re-run the
+script.
+Do not stop `homelab-netmon.timer` for it: that would also stop raspi5's LAN metrics and fire
+`NetmonNodeScriptStale`.
+
 `kine-offline-compact.sh` stops k3s, checkpoints the WAL, takes a `cp -a` backup of `state.db`,
 runs `kine-offline-compact.py` — the same `DELETE`/`UPDATE` kine's own compactor runs
 (`pkg/drivers/sqlite/sqlite.go` `CompactSQL` + `pkg/drivers/generic/generic.go`
@@ -406,6 +549,27 @@ kubectl get volumes -n longhorn-system
 kubectl get storageclass
 ```
 
+#### Known constraint: single-replica Prometheus volume (since 2026-12-12)
+
+With raspi4 gone, the Prometheus TSDB volume (20 Gi, `metrics` group) runs with
+`numberOfReplicas=1`. No node except mba1 has room for a second 20 Gi replica under Longhorn's
+25 % minimal-available rule. Losing the node that holds that replica loses the metrics history. This is
+acceptable (14-day cache, excluded from snapshots), but it is a deviation from the replication-2
+default, tracked in homelab#407.
+
+Mba1 maintenance while the volume has one replica:
+
+- Expect a metrics gap on every mba1 reboot (scheduled MacBook reboots and T2 resets included):
+  the volume faults and Prometheus restarts.
+- Before draining mba1, scale Prometheus down so the volume detaches. Otherwise the
+  `block-if-contains-last-replica` drain policy blocks the drain. Scale it back to 1 afterwards.
+
+  ```bash
+  kubectl -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'
+  # drain and maintain mba1, then:
+  kubectl -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":1}}'
+  ```
+
 #### Longhorn UI (Internal Only)
 
 ```bash
@@ -425,7 +589,7 @@ top: `influx backup` stages a full copy of the InfluxDB data (164 KB today — L
 
 ```bash
 # Check free space on root (min 10GB recommended)
-ansible raspi5,raspi4 -m command -a "df -h /"
+ansible raspi5 -m command -a "df -h /"
 
 # Check Longhorn node storage status in UI
 # http://localhost:8080 -> Node
@@ -512,7 +676,7 @@ The Prometheus TSDB PVC
 (`prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0`,
 namespace `monitoring`, 20 Gi, retention 14 d) is excluded from `daily-snapshot`: its TSDB
 rewrites blocks constantly, so the snapshot chain reached 46 G (7 snapshots = 40.7 G) and filled
-raspi4's 58 G SD card, causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
+raspi4's 58 G SD card (raspi4 left the cluster on 2026-12-12), causing DiskPressure on 2026-09-11 — metrics are a 14-day cache, no
 snapshot protection needed.
 
 - **Mechanism:** `infra/playbooks/41_monitoring.yml` labels the PVC
@@ -614,6 +778,149 @@ snapshot protection needed.
     minutes (60 × 10 s) before failing (expected, not a hang — the PVC only exists after the
     real Helm deploy).
 
+#### Stale engines after an iscsid restart (#362)
+
+**Cause.** A Longhorn engine (one process per attached volume, inside the instance-manager pod on the
+node where the volume is attached) caches the host process id of `iscsid` once, when its iSCSI frontend
+starts (go-iscsi-helper `NewNamespaceExecutor("iscsid", "/host/proc")`). Every later frontend operation runs
+`nsenter` into that process's namespaces. If `iscsid` restarts on that node, every engine started before
+the restart is **stale**: an online expansion hangs at the frontend rescan (`Failed to expand the frontend …
+nsenter: cannot open /host/proc/<pid>/ns/mnt`), and a detach logs `Error when shutting down frontend` and may
+leave an iSCSI session behind. Normal I/O keeps working. Triggers: needrestart after unattended upgrades (it
+restarted `iscsid` weekly on raspi5 until the `longhorn_prereqs` override, see Prevention), an `open-iscsi`
+package upgrade, a manual `systemctl restart iscsid`. A k3s restart alone does not change the `iscsid` pid,
+and the age of the instance-manager pod is not a usable signal (new engines start under old instance
+managers). Upstream: longhorn/longhorn#10544 and longhorn/longhorn#13334, fixed in Longhorn 1.11.3+ (1.11.x),
+1.12.1+ or 1.13.0+; nothing for 1.7.x. Incident: homelab#359 (about 6 minutes without PostgreSQL).
+
+**Shell.** Paste the blocks below into a `bash` subshell (type `bash` first; they use arrays, functions and
+here-strings). Set the access mode once per subshell:
+
+```bash
+SSH_CFG=()                                     # on the LAN
+kc() { kubectl --request-timeout=20s "$@"; }   # on the LAN (default KUBECONFIG)
+# off the LAN instead (see "Off-LAN kubectl / Ansible Access"; the tunnel forward must be open):
+# SSH_CFG=(-F "$HOME/.ssh/homelab-offlan.conf")
+# kc() { kubectl --kubeconfig "$HOME/.kube/config" --context tunnel --request-timeout=20s "$@"; }
+```
+
+**Check (read-only, all nodes).** Compares every engine process with the newest `iscsid` process on its node.
+
+```bash
+for ip in 192.168.1.61 192.168.1.66 192.168.1.16; do
+  echo "== $ip"
+  ssh "${SSH_CFG[@]}" -o ConnectTimeout=30 "ansible@$ip" 'bash -s' <<'EOF'
+now=$(date +%s); newest=0
+for p in $(pgrep -x iscsid); do
+  et=$(ps -o etimes= -p "$p" | tr -d ' '); [ -n "$et" ] || continue
+  s=$(( now - et )); [ "$s" -gt "$newest" ] && newest=$s
+done
+if [ "$newest" -gt 0 ]; then echo "newest iscsid started $(date -d @"$newest" -Is)"
+else echo "iscsid is NOT running: every engine below is STALE"; fi
+psout=$(ps -eo pid=,etimes=,args=)   # snapshot first, so the loop never lists its own sed
+found=0
+while read -r pid et args; do
+  case " $args " in *longhorn*" controller "*) ;; *) continue ;; esac
+  vol=$(printf '%s\n' "$args" | sed -n 's/.* controller \([^ ]*\).*/\1/p'); [ -n "$vol" ] || continue
+  found=1; st=$(( now - et ))
+  if [ "$newest" -eq 0 ] || [ "$st" -lt "$newest" ]; then v=STALE; else v=ok; fi
+  echo "engine $vol pid $pid started $(date -d @"$st" -Is) $v"
+done <<< "$psout"
+[ "$found" -eq 1 ] || echo "no engine on this node"
+EOF
+done
+# map the volume names to PVCs
+kc get pv -o custom-columns=PV:.metadata.name,NS:.spec.claimRef.namespace,PVC:.spec.claimRef.name
+```
+
+Reading: `ok` everywhere = nothing to do. `STALE` = refresh that volume's engine (below) before any PVC
+expansion, Longhorn upgrade, node maintenance or planned detach. A node with replicas only prints
+`no engine on this node` (replica processes never use `nsenter`). The single-volume variant is precheck P7
+in "Growing the PostgreSQL volume". To find what restarted `iscsid` on a node:
+`sudo journalctl -u iscsid --since -30d | grep -E 'Stopping|Starting'` and
+`sudo zgrep -h 'Restarting services' /var/log/unattended-upgrades/unattended-upgrades-dpkg.log*`.
+
+**While anything is STALE:** no PVC expansion, no Longhorn upgrade, no node maintenance, no manual detach,
+no `iscsid` restart. Normal operation continues.
+
+**Refresh one stale engine (MUTATION, owner).** Scale the workload to 0 so that the volume really detaches,
+then back to 1: the next attach starts a fresh engine. A plain pod delete is not enough (the volume can stay
+attached on the same node with the same engine). One workload at a time, the next one only after the
+previous one is verified. Window: not 01:30–03:30 or 04:30–05:30 (snapshots, restic, metrics trim) and not
+06:00–09:00 (unattended upgrades, and the replica rebuilds after the scheduled mba morning reboots once
+homelab#367 is live); no playbook running;
+all volumes `healthy` (`kc -n longhorn-system get volumes.longhorn.io`).
+
+| Workload | `NS` / `W` | `SEL` (pod selector) | `PVC` | What sets the replicas back |
+|---|---|---|---|---|
+| open-webui | `apps` / `deploy/open-webui` | `app=open-webui` | `open-webui-data` | playbook 54 |
+| n8n (check that no execution is running: Recreate kills it) | `apps` / `deploy/n8n` | `app=n8n` | `n8n-data` | playbook 52 |
+| influxdb2 | `apps` / `sts/influxdb2` | `app.kubernetes.io/instance=influxdb2` | `influxdb2` | Helm via playbook 50 |
+| mosquitto | `apps` / `deploy/mosquitto` | `app=mosquitto` | `mosquitto-data` | playbook 50 |
+| postgresql (every DB client restarts; see "Growing the PostgreSQL volume", P7m) | `apps` / `sts/postgresql` | `app=postgresql` | `data-postgresql-0` | playbook 50 |
+| grafana | `monitoring` / `deploy/kube-prometheus-stack-grafana` | `app.kubernetes.io/name=grafana` | `kube-prometheus-stack-grafana` | Helm via playbook 41 |
+| prometheus: scale the Prometheus object, not the StatefulSet (the operator reverts a direct scale): `kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'` instead of the scale lines, later `1` | `monitoring` / `sts/prometheus-kube-prometheus-stack-prometheus` (status only) | `prometheus=kube-prometheus-stack-prometheus` | `prometheus-kube-prometheus-stack-prometheus-db-prometheus-kube-prometheus-stack-prometheus-0` | operator, playbook 41 |
+| a Flux-managed app with a PVC (none today) | – | – | – | Flux (10 min): `flux suspend kustomization apps` first, `flux resume kustomization apps` after |
+
+```bash
+NS=apps; W=deploy/open-webui; SEL=app=open-webui; PVC=open-webui-data   # one row of the table
+VOL=$(kc -n "$NS" get pvc "$PVC" -o jsonpath='{.spec.volumeName}')
+OLD=$(kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.status.currentNodeID}')
+OLD_IP=$(kc get node "$OLD" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+IM=$(kc -n longhorn-system get engines.longhorn.io -l longhornvolume="$VOL" -o jsonpath='{.items[0].status.instanceManagerName}')
+echo "$VOL on $OLD ($OLD_IP), instance manager $IM"
+kc -n "$NS" scale "$W" --replicas=0
+kc -n "$NS" wait --for=delete pod -l "$SEL" --timeout=180s || true
+s=unknown
+for i in $(seq 60); do
+  s=$(kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.status.state}'); echo "$i: $s"
+  [ "$s" = detached ] && break; sleep 5
+done
+if [ "$s" = detached ]; then
+  # the stale engine could not log out: remove its iSCSI session on the old node BEFORE the scale-up
+  ssh "${SSH_CFG[@]}" "ansible@$OLD_IP" "sudo -n iscsiadm -m session 2>/dev/null | grep -F $VOL || echo 'no leftover session'"
+  ssh "${SSH_CFG[@]}" "ansible@$OLD_IP" "sudo -n iscsiadm -m node -T iqn.2019-10.io.longhorn:$VOL -u 2>/dev/null || true; sudo -n iscsiadm -m node -T iqn.2019-10.io.longhorn:$VOL -o delete 2>/dev/null || true"
+  kc -n "$NS" scale "$W" --replicas=1
+  kc -n "$NS" rollout status "$W" --timeout=15m
+else
+  echo "STOP: $VOL is still '$s' after 5 minutes; the workload stays at 0. Follow the stop rule below."
+fi
+```
+
+Verify: the pod is Ready with 0 restarts, the volume is `attached`/`healthy`, the check above prints `ok` for
+it, the app answers (n8n needs about 4 minutes), and `kc -n "$NS" get "$W"` shows 1 replica again
+(`WorkloadScaledToZero` reports a workload left at 0 after an hour; `WorkloadUnavailable` ignores spec 0 on
+purpose). Expected downtime: 1 to 3 minutes; open-webui up to about 7 minutes when it lands on a node without
+its image.
+
+Stop rule (the block printed `STOP`): `kc -n longhorn-system get volumeattachments.longhorn.io "$VOL" -o yaml`
+(attachment tickets) and `kc -n longhorn-system logs "$IM" --since=10m | grep -F "$VOL"`. A snapshot or backup
+ticket: wait until it is gone, then run the `if` part again by hand. A stuck engine: the last resort is
+deleting the instance-manager pod `$IM`, which restarts **every engine and every replica process on that
+node** (all workloads with volumes there restart, replicas rebuild); follow the "Stale engine" recovery steps
+in "Growing the PostgreSQL volume" → "If the expansion gets stuck", then the session cleanup and the scale-up.
+A graceful reboot of the node also refreshes `iscsid` and every engine on it at once and is the gentler
+option when several volumes on one node are stale (owner go).
+
+**Prevention.** `infra/roles/longhorn_prereqs` writes `/etc/needrestart/conf.d/50-longhorn-iscsid.conf`
+(`longhorn_prereqs_needrestart_skip_iscsid`, default `true`), so needrestart lists `iscsid` under
+"Service restarts being deferred" instead of restarting it. Apply from an up-to-date main checkout, `--check`
+first (with this tag only the needrestart tasks run, so `--diff` shows just the snippet):
+
+```bash
+ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o ControlMaster=auto -o ControlPersist=60s" \
+  ansible-playbook infra/playbooks/20_k3s.yml --tags longhorn-needrestart --check --diff   # off the LAN; on the LAN drop ANSIBLE_SSH_ARGS
+ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o ControlMaster=auto -o ControlPersist=60s" \
+  ansible-playbook infra/playbooks/20_k3s.yml --tags longhorn-needrestart
+# verify on each node (read-only); expect: (?^:^iscsid) => 0
+sudo perl -e 'do "/etc/needrestart/needrestart.conf"; print map {"$_ => $nrconf{override_rc}{$_}\n"} grep {/iscsid/} keys %{$nrconf{override_rc}}'
+```
+
+It does not cover an upgrade of the `open-iscsi` package itself: after one, run the check above. The deferred
+libraries in `iscsid` are picked up by the next reboot (the Pis need an occasional graceful reboot). The
+structural fix is Longhorn 1.11.3+ (1.11.x), 1.12.1+ or 1.13.0+; remove the override after that upgrade
+(`longhorn_prereqs_needrestart_skip_iscsid: false`, apply, then delete the option).
+
 ---
 
 ### cert-manager / TLS
@@ -662,12 +969,80 @@ kubectl get secret cloudflare-api-token -n platform -o yaml
 #### Status
 
 ```bash
-# Pod status
-kubectl -n platform get pods -l app=cloudflared
+# Pod status (the chart's only pod label is pod=cloudflared)
+kubectl -n platform get pods -l pod=cloudflared -o wide
 
 # Logs
-kubectl -n platform logs -l app=cloudflared --tail=50
+kubectl -n platform logs -l pod=cloudflared --prefix --tail=50
 ```
+
+#### Replicas and placement (#322)
+
+cloudflared runs as **two replicas of the same tunnel** (same token; Cloudflare allows up to 25 replicas
+per tunnel and spreads requests over all connected replicas). It carries every public route and
+`ssh.furchert.ch`, the only off-LAN way in, so one node's k3s restart must never leave it without a
+supervised replica:
+
+- `replicaCount: 2` in `cluster/values/cloudflared.yaml`.
+- Chart 0.1.2 renders no affinity, probes beyond its liveness probe, resources or security contexts, so
+  `40_platform.yml` patches its Deployment: a **required pod anti-affinity** on `kubernetes.io/hostname`
+  (never two replicas on one node), a **readinessProbe** on `/ready` (200 only with an edge connection)
+  and `minReadySeconds: 10`. With the default rolling update (maxSurge 1, maxUnavailable 0) an old pod
+  is removed only after a new pod holds an edge connection. Helm's three-way merge keeps these fields on
+  later chart upgrades; drop the patch task once a chart version renders them itself.
+- A PodDisruptionBudget `cloudflared` (`minAvailable: 1`). It guards manual drains and other eviction-API
+  callers only; nothing in this repo drains nodes.
+- Consequence: every pod-template change (image bump, ingress change via the restart task) needs a
+  **third schedulable node** for the surge pod. With two nodes down the rollout waits (old pods keep
+  serving) and the Helm task's 3 min wait fails the playbook run.
+
+Apply only the cloudflared part: the namespace, the two Helm repo tasks, the Helm release, the PDB and the patch. No tunnel
+ingress PUT, no restart task, no Traefik values, so it is safe before a k3s upgrade. Off-LAN, add the
+SSH jump config and the tunnel kubeconfig (`~/.kube/tunnel.yaml`, see "Off-LAN kubectl / Ansible
+Access"). Prerequisite for the diff checks below: the helm-diff plugin (`helm plugin list` shows `diff`
+3.4.1 or newer). Without it the helm module prints no diff and always reports the release as changed.
+
+```bash
+ansible-playbook infra/playbooks/40_platform.yml --tags cloudflared --list-tasks   # 6 tasks, ending with the patch
+ansible-playbook infra/playbooks/40_platform.yml --tags cloudflared --check --diff
+ansible-playbook infra/playbooks/40_platform.yml --tags cloudflared
+# off-LAN: ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=60s" \
+#   ansible-playbook … -e kubeconfig="$HOME/.kube/tunnel.yaml"
+```
+
+- **Never run this playbook with `-v`**: the helm module's result includes the release values, which
+  hold the tunnel token. The plain `--diff` is safe (helm-diff masks Secret data).
+- On the first run the "Cloudflared deployen" diff must show only `replicas: 1` → `2`. Any other change
+  restarts the pods during the Helm step, before the placement patch: stop and investigate.
+- Helm only adds the second pod; the patch task then replaces both pods, and a new pod never lands on a
+  node that still runs a cloudflared pod. An SSH session that runs through a replaced pod drops once;
+  reconnect.
+
+Verify:
+
+```bash
+kubectl -n platform rollout status deploy/cloudflared-cloudflare-tunnel-remote --timeout=5m
+kubectl -n platform get deploy cloudflared-cloudflare-tunnel-remote -o jsonpath='{.status.updatedReplicas}/{.status.readyReplicas} {.spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey} {.spec.template.spec.containers[0].readinessProbe.httpGet.path}{"\n"}'
+                                                       # 2/2 kubernetes.io/hostname /ready
+kubectl -n platform get pods -l pod=cloudflared -o wide   # 2x 1/1 Running, two different nodes
+kubectl -n platform get pdb cloudflared                   # ALLOWED DISRUPTIONS 1
+ansible-playbook infra/playbooks/40_platform.yml --tags cloudflared --check --diff   # again: changed=0
+```
+
+Rollback. The patched fields survive Helm and a plain revert, so remove them explicitly:
+
+```bash
+kubectl -n platform rollout undo deploy/cloudflared-cloudflare-tunnel-remote   # abort a stuck rollout only
+# strategic merge with nulls: works with and without a preceding rollout undo
+kubectl -n platform patch deploy cloudflared-cloudflare-tunnel-remote --type strategic -p '{"spec":{"minReadySeconds":null,"template":{"spec":{"affinity":null,"containers":[{"name":"cloudflared","readinessProbe":null}]}}}}'
+kubectl -n platform delete pdb cloudflared
+kubectl -n platform scale deploy/cloudflared-cloudflare-tunnel-remote --replicas=1
+```
+
+Then, before the next playbook-40 run, open a PR that sets `replicaCount: 1` and removes the PDB and patch
+tasks but keeps the `tags: [cloudflared]` lines. A plain `git revert` of #322 also drops the tags, so a
+`--tags cloudflared` run would select nothing, and a full run would re-apply the ingress, the restart and
+the Traefik values.
 
 #### Add New Public Endpoint
 
@@ -677,12 +1052,37 @@ kubectl -n platform logs -l app=cloudflared --tail=50
 
 Worked example: `mcp.furchert.ch` in "mcp-hub (Flux, #170 onboarding)".
 
+#### Internal-only paths on public hosts
+
+Some paths of a public host answer `404` at the tunnel because only in-cluster callers use them.
+These are `path` rules in `cf_ingress_body`, placed before the host's general rule (first match wins):
+
+- `n8n.furchert.ch`: every `webhook*` variant of `…/club-mcp-gateway` (see "club-mcp").
+- `auth.furchert.ch` (#306): the admin API `/api/v1/*`, the Swagger UI (`/swagger-ui.html`,
+  `/swagger-ui/*`) and the OpenAPI documents (`/api-docs*`, `/v3/api-docs*`). The OIDC/OAuth paths
+  stay public. Admin work goes through furchert.ch `/dashboard/auth`. For the raw API or the Swagger UI
+  from the Mac use `kubectl -n apps port-forward svc/auth-service 18080:8080` and
+  `http://localhost:18080/swagger-ui.html`.
+- `device.furchert.ch` (#121): the REST API `/devices*` and `/schedules*`. furchert-ch calls it
+  in-cluster; the device firmware uses MQTT only. `/ws`, the Swagger UI and `/actuator/health` stay
+  public. For the raw API from the Mac use `kubectl -n apps port-forward svc/device-service 18081:8081`.
+
+A `40_platform.yml` run replaces the whole tunnel configuration with `cf_ingress_body` from the
+checkout. `--check` skips that PUT (the task has `no_log`), so it never shows the new ingress list; it
+only reports the cloudflared restart task as changed when the list differs. Run it from an up-to-date
+`main` on the home network: the restart drops an off-LAN SSH forward. Before the run, compare the
+tunnel's published application routes in the Cloudflare dashboard (Networking → Tunnels → the tunnel
+→ Routes; formerly "Public Hostname") with `cf_ingress_body`.
+
 #### Restart Tunnel Pod
 
 ```bash
 kubectl -n platform rollout restart deployment/cloudflared-cloudflare-tunnel-remote
 kubectl -n platform rollout status deployment/cloudflared-cloudflare-tunnel-remote
 ```
+
+With two replicas the restart rolls one pod at a time and keeps a connected replica (see "Replicas and
+placement"); an off-LAN SSH session through a replaced pod still drops once.
 
 #### Full Tunnel Recreate (Emergency)
 
@@ -726,14 +1126,14 @@ Always pair `~/.ssh/homelab` with `IdentitiesOnly yes` (`-o IdentitiesOnly=yes` 
 
 #### Update Ingress List
 
-SSH ingress is configured in `infra/playbooks/40_platform.yml`. To add raspi4 SSH:
+SSH ingress is configured in `infra/playbooks/40_platform.yml`. To add SSH for another node (example: mba1):
 
 ```yaml
 ingress:
   - hostname: "ssh.furchert.ch"
     service: "ssh://192.168.1.61:22"
-  - hostname: "ssh-raspi4.furchert.ch"
-    service: "ssh://192.168.1.163:22"
+  - hostname: "ssh-mba1.furchert.ch"
+    service: "ssh://192.168.1.66:22"
   - service: "http_status:404"
 ```
 
@@ -838,6 +1238,13 @@ ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o ControlMaster=auto -o Con
 - Keep the file private: `chmod 600 ~/.ssh/homelab-offlan.conf`.
 - Verified on all four nodes on 2026-09-24 (with `accept-new` and existing known_hosts entries).
 
+raspi5 alone also works without the jump config: `infra/inventory/remote.yml` keeps the LAN IPs as
+`ansible_host` and routes raspi5 through `cloudflared access ssh --hostname ssh.furchert.ch`
+(`ansible-playbook infra/playbooks/10_base.yml -i infra/inventory/remote.yml -l raspi5 …`). It passes
+`IdentitiesOnly=yes`, so the key from `ansible_ssh_private_key_file` (`group_vars/all.yml`) must exist at that
+path; otherwise add `-e ansible_ssh_private_key_file=<path>`. The other nodes have no tunnel hostname and need
+the jump config.
+
 #### One-shot kubectl over SSH (no port-forward, no `tunnel` context)
 
 For a single read or a single-manifest apply, run kubectl on the control-plane node through the
@@ -871,6 +1278,232 @@ short form of the commands above.
 
 ---
 
+### fail2ban (#98)
+
+fail2ban throttles repeated SSH authentication failures from devices on the LAN; sshd is key-only, and UFW
+opens port 22 to the LAN and the k3s pod/service CIDRs only. It never bans the cluster's own paths: loopback, the k3s pod
+CIDR and every inventory node are in `ignoreip` (`hardening_fail2ban_ignoreip`), because tunnelled SSH
+arrives from a cloudflared replica and a ban there would only cut the operator's off-LAN access.
+
+`fail2ban.service` is `Type=simple`, so a server that exits right after `systemctl start` used to look like a
+successful start. The `hardening` role therefore tests the configuration, restarts fail2ban for a changed jail
+only if the test passes, and fails the host on a failed test or if `fail2ban-client status sshd` does not answer
+within a minute. After a failed test, fix the configuration, run `sudo systemctl restart fail2ban` once (the
+skipped restart is not repeated, because the jail file no longer changes) and re-run the role.
+
+```bash
+# On the node
+sudo fail2ban-client status sshd                 # jail up, currently/total banned
+sudo fail2ban-client set sshd unbanip <ip>       # lift a ban
+
+# Read-only diagnosis when the client reports "Is fail2ban running?"
+systemctl status fail2ban --no-pager -l
+systemctl show fail2ban -p UnitFileState,ActiveState,SubState,Result,ExecMainStatus,NRestarts
+sudo journalctl -u fail2ban -b --no-pager -n 100   # -b -1: previous boot
+sudo tail -n 100 /var/log/fail2ban.log
+dpkg-query -W fail2ban python3-systemd python3-pyasyncore nftables
+apt-cache policy fail2ban
+sudo fail2ban-client --test                       # configuration test, starts nothing
+ls -l /etc/fail2ban/jail.local /etc/fail2ban/jail.d/
+command -v nft                                    # Ubuntu's default ban action uses nft
+
+# Re-apply the role on one node (off-LAN: ANSIBLE_SSH_ARGS prefix from "Off-LAN kubectl / Ansible Access")
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags hardening --check --diff
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags hardening   # a second run reports changed=0
+```
+
+Known causes: Ubuntu 24.04's release package `1.0.2-3` crashes on Python 3.12 (`No module named 'asynchat'`,
+LP #2055114). The fixed `1.0.2-3ubuntu0.1` is in noble-updates only, which unattended-upgrades does not install,
+and the role's `state: present` never upgrades: `sudo apt-get install --only-upgrade fail2ban`. This needs the
+`noble-updates` suite, which the `base` role manages in `/etc/apt/sources.list.d/ubuntu.sources` (#346,
+`ansible-playbook infra/playbooks/10_base.yml --tags apt`); on a node without it the command does nothing. A
+configuration error exits with status 255, which systemd does not restart. Without `nft`, fail2ban runs but its bans fail
+(errors in `/var/log/fail2ban.log`).
+
+---
+
+### Cloudflare Access for grafana, n8n, club, ai and ssh (#121)
+
+`ssh.furchert.ch` already sits behind a Cloudflare Access application, which `cloudflared access ssh`
+and the off-LAN runbooks need. `grafana`, `n8n`, `club` and `ai.furchert.ch` are public tunnel routes
+protected only by each app's own login:
+
+- Grafana: a local admin account.
+- n8n: a local owner account, because OIDC single sign-on is enterprise-only in the n8n community
+  edition; account MFA is #280.
+- Open WebUI (`club`): a local admin account, signup off.
+- LiteLLM (`ai`): SSO against auth-service, plus the break-glass form `/fallback/login`, which accepts
+  `admin` + the master key and grants `proxy_admin`. The master key also works on the API.
+
+This runbook puts all four behind Access with the same owner-only policy. For `ai`, a second policy lets
+scripts in with an Access service token. It is done in the Cloudflare dashboard. A read-only drift check
+of the result is a follow-up (#121; run from the Mac with a read-only token, never in CI).
+
+`auth`, `mcp`, `club-mcp`, `device` and the apex stay without Access: they serve public OIDC/OAuth flows,
+the claude.ai connectors (protected by the Anthropic-range WAF rule) or the public site. `device` gets
+tunnel 404 rules for its REST API instead ("Internal-only paths on public hosts").
+
+**Who reaches these hosts from outside the browser** (n8n workflow exports in doemefu/homelab-n8n,
+club-assistant repo, all homelab repos, 2026-11-03 and 2026-11-12):
+
+| Host | Caller outside a browser | Path | Handling |
+|---|---|---|---|
+| `n8n.furchert.ch` | Telegram Bot API → Telegram Trigger of the active workflow `m6_telegram_drafting` | `/webhook/<webhookId>/webhook` | **Bypass application** for exactly this path (step 4), created in the same sitting as the n8n app |
+| `n8n.furchert.ch` | Open WebUI club pipe → `m6_chat_agent`, `m6_chat_commands` webhooks; club-mcp → `club-mcp-gateway` | — | in-cluster (`n8n.apps.svc.cluster.local`), not affected |
+| `n8n.furchert.ch` | Approve/edit links in the drafting messages: the send-and-wait nodes "Approval SendAndWait" and "Form SendAndWait" of `m6_telegram_drafting`, opened in the phone's Telegram browser | `/webhook-waiting/*` | No bypass. The owner is the only authorized chat, so the phone shows the e-mail PIN page once per 24 h session, then the link works |
+| `n8n.furchert.ch` | Workflow export/import and seeding scripts and agents using the n8n public API (`/api/v1/*`) from the Mac, including the club-assistant scripts that default to `N8N_BASE_URL=https://n8n.furchert.ch` | `/api/v1/*` | No bypass: use `kubectl -n apps port-forward svc/n8n 5678:80` and `N8N_BASE_URL=http://localhost:5678` (pre-check 3) |
+| `n8n.furchert.ch` | club-assistant `scripts/backup.sh`, documented as a nightly 04:00 cron on raspi5, calls `export_workflows.sh` when `N8N_API_KEY` is set | `/api/v1/*` | **Blocking** pre-check 2 |
+| `n8n.furchert.ch` | Google OAuth credential callback `/rest/oauth2-credential/callback` | — | browser redirect in a session that already passed Access, so no change |
+| `grafana.furchert.ch` | none (browser only; alert links in Discord open in the browser) | — | — |
+| `club.furchert.ch` | none (single user; Open WebUI calls LiteLLM and n8n in-cluster; socket.io is same-origin) | — | — |
+| `ai.furchert.ch` | `scripts/smoke-test-litellm.sh` (this repo), club-assistant operator scripts (`backfill_drive_corpus.py`, `ocr_backfill.py`, `seed_golden_examples.py`, `eval_embed_d5.py`, `smoke_litellm_club.sh`) and any OpenAI- or Anthropic-compatible client on the Mac, all with bearer virtual keys or the master key | `/v1/*`, `/health/*` | **Service Auth policy** with an Access service token (step 3). Scripts send `CF-Access-Client-Id` and `CF-Access-Client-Secret`. Alternative without a token: `kubectl -n apps port-forward svc/litellm 4000:4000` and `http://localhost:4000`. **Never** a path bypass for `/v1/*` |
+| `ai.furchert.ch` | LiteLLM SSO callback `/sso/callback` | — | top-level browser redirect in a session that already passed Access, so no change |
+| `ai.furchert.ch` | Open WebUI, n8n and the club pipe | — | in-cluster (`litellm.apps.svc.cluster.local:4000`), not affected |
+
+The exports cover the workflows the backup workflow writes to GitHub. Before step 4, check in the n8n UI
+that no other **active** workflow has a Webhook, Form, Chat or Telegram trigger, or a Send-and-Wait or
+"Wait → On webhook call" node. The Google Drive, Gmail and schedule triggers poll outbound and are not
+affected.
+
+**Pre-checks (owner).** 1–4 block the n8n application; 5 blocks the ai application.
+
+1. n8n → Credentials → "n8n account" (type n8n API), used by "Back up n8n workflows to Github": its
+   Base URL must be `http://localhost:5678/api/v1` (n8n calling itself inside the pod; no port-forward
+   needed). If it is `https://n8n.furchert.ch/api/v1`, the backup request leaves the pod, comes back
+   through Access and fails. Change it first, then run the backup workflow once by hand from the UI.
+2. raspi5 crontab: `ssh raspi5 'crontab -l; sudo crontab -l' 2>/dev/null | grep -n backup.sh`. If the
+   club-assistant `backup.sh` runs there with `N8N_API_KEY` set, point its `N8N_BASE_URL` at the n8n
+   Service's ClusterIP, which a k3s node can reach
+   (`N8N_BASE_URL=http://$(kubectl -n apps get svc n8n -o jsonpath='{.spec.clusterIP}')`), or drop
+   the export step before step 2, and confirm the next nightly run is green.
+3. club-assistant scripts that default to `N8N_BASE_URL=https://n8n.furchert.ch` (`n8n_import.py`,
+   `n8n_put.py`, `seed_*_datatable.py`, `verify_eval_run.py`, `export_workflows.sh`): change their
+   default to the port-forward URL `http://localhost:5678` (owner commit in the club-assistant repo).
+4. n8n → workflow `m6_telegram_drafting` → Telegram Trigger node → Webhook URLs → **Production URL**.
+   Note the path; it has the form `/webhook/<webhookId>/webhook`. Never put the id into this public repo.
+   Plan homelab#320 (PUBLIC CONNECT on the n8n and club databases) for the same period as the n8n app.
+5. ai callers: create the service token (step 3) first, then give every script that targets
+   `https://ai.furchert.ch` the two headers (env `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`,
+   see "Scripts and the ai service token" below) or move it to the port-forward. The club-assistant
+   script defaults are owner commits. While at it, check that the LiteLLM master key is a long random
+   value (at least 32 random bytes); it remains the break-glass admin password behind Access.
+
+**Steps (Cloudflare dashboard, `one.dash.cloudflare.com`):**
+
+1. **Login method:** Zero Trust → Integrations → Identity providers → Add new identity provider →
+   **One-time PIN** (skip if it is already listed).
+2. **Owner-only application per host.** Zero Trust → Access controls → Applications → Create new
+   application → Self-hosted and private → Add public hostname. Use these values:
+   - Application name: `grafana` (then `club`, `n8n` and `ai` the same way; `n8n` only after pre-checks
+     1–4 and together with step 4, `ai` only after pre-check 5 and step 3).
+   - Subdomain `grafana` (or `club`, `n8n`, `ai`), Domain `furchert.ch`. Leave the path empty, so the
+     whole host is covered.
+   - Session duration: `24 hours`.
+   - Identity providers: only One-time PIN; enable "Apply instant authentication".
+   - Access policies → create a policy `owner-only`: Action **Allow**, Include → **Emails** → your own
+     e-mail address. Reuse the same policy for every other application.
+   - Create.
+3. **ai service token and Service Auth policy (ai only).**
+   - Zero Trust → Access controls → Service credentials → Service Tokens → Create Service Token. Name
+     `ai-scripts`, duration 1 year (note the expiry date in #121). Copy the Client ID and Client Secret
+     once; the secret is shown only now. Keep both in the password manager and in the local environment
+     of the machines that run scripts, never in a repo or in this cluster.
+   - Access controls → Policies → create a policy `ai-scripts`: Action **Service Auth**, Include →
+     **Service Token** → `ai-scripts`.
+   - In the `ai` application, attach `owner-only` **and** `ai-scripts`. Do not add a Bypass policy or a
+     second application for any `ai` path, `/v1/*` included: a bypass would leave the master key usable
+     as an internet-facing admin credential.
+4. **Telegram bypass (n8n only, same sitting as the n8n app).** Create new application → Self-hosted and
+   private → Add public hostname with these values:
+   - Application name: `n8n-telegram-webhook`.
+   - Subdomain `n8n`, Domain `furchert.ch`, Path `webhook/<webhookId>/webhook` (from pre-check 4).
+   - Policy: Action **Bypass**. Include → **IP ranges** → Telegram's webhook source ranges
+     `149.154.160.0/20` and `91.108.4.0/22` (or Include → **Everyone** if Telegram deliveries fail).
+
+   Access applies the most specific path, so only this one URL skips the login. Bypass requests are not
+   logged by Access. What protects this path is the unguessable `<webhookId>` and n8n's check of
+   Telegram's secret-token header (`X-Telegram-Bot-Api-Secret-Token`), not the IP ranges: anyone can
+   create a bot and point its webhook at this URL, and Telegram's servers then deliver from inside the
+   ranges. Do not add bypass rules for other n8n paths.
+5. **ssh.furchert.ch (already exists; optional, may come after the four apps):** Zero Trust → Access
+   controls → Applications → the SSH application. Attach the `owner-only` policy. Remove its old policy
+   only after `cloudflared access login https://ssh.furchert.ch` and an off-LAN `ssh raspi5` still work.
+   Do this **on the LAN** (a direct `ssh raspi5` is the fallback) and never on the day of a maintenance
+   window (Mosquitto #122 phases, the device-service database window #153), because off-LAN kubectl runs
+   through `ssh.furchert.ch`. Record the IdP and session length in #121, not here.
+
+**Scripts and the ai service token.** A script reaches `https://ai.furchert.ch` with both headers on
+every request, next to its own `Authorization: Bearer <key>`:
+
+```bash
+export CF_ACCESS_CLIENT_ID=<client id>.access CF_ACCESS_CLIENT_SECRET=<client secret>   # from the password manager
+curl -s https://ai.furchert.ch/v1/models \
+  -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+  -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+```
+
+- `scripts/smoke-test-litellm.sh` sends the two headers when both variables are set.
+- Python clients: `openai.OpenAI(base_url=..., api_key=..., default_headers={"CF-Access-Client-Id": ..., "CF-Access-Client-Secret": ...})`
+  or the same two entries in an `httpx`/`requests` headers dict.
+- Claude Code (`ANTHROPIC_BASE_URL=https://ai.furchert.ch`): `ANTHROPIC_CUSTOM_HEADERS` with one
+  `Name: Value` per line in the local settings `env`.
+- Rotation: create a new token, update the environments, attach it to the `ai-scripts` policy, then
+  revoke the old one. A leaked token alone gets past Access but still needs a LiteLLM key.
+
+**Verification:**
+
+```bash
+# expect 302 to <team>.cloudflareaccess.com for each host (no Access session in curl)
+for h in grafana n8n club ai; do
+  curl -s -o /dev/null -w "$h %{http_code} %{redirect_url}\n" "https://$h.furchert.ch/"
+done
+curl -s -o /dev/null -w '%{http_code}\n' https://n8n.furchert.ch/rest/settings     # not 200 from n8n
+# ai: a bearer key alone gets the Access response (302 or 403), never LiteLLM's answer
+curl -s -o /dev/null -w '%{http_code}\n' https://ai.furchert.ch/v1/models -H "Authorization: Bearer $LITELLM_MASTER_KEY"
+# ai: with the service-token headers, LiteLLM answers (smoke test: all 5 checks pass)
+LITELLM_MASTER_KEY=sk-... CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=... ./scripts/smoke-test-litellm.sh
+# Telegram path: with the IP-range bypass, a request from the Mac is outside the ranges and gets an
+# Access response (redirect or block page), not n8n; Telegram itself is tested below.
+# With the Everyone bypass, n8n answers 403 (missing Telegram secret-token header).
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -X POST "https://n8n.furchert.ch/webhook/<webhookId>/webhook"
+# n8n's own secret-token check, independent of Access: an in-cluster POST without the header → 403
+kubectl -n apps exec deploy/n8n -- node -e \
+  "fetch('http://localhost:5678/webhook/<webhookId>/webhook',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}).then(r=>console.log(r.status))"
+```
+
+Then:
+- Browser: every host asks for the e-mail PIN once, then shows the app login.
+- Telegram: send a message to the club bot; `m6_telegram_drafting` shows a new execution (this is the real
+  test of the bypass). From the phone, approve one draft and open the edit form once: the PIN page appears
+  at most once per session, then the link works.
+- The backup run started by hand in pre-check 1, and the next scheduled run, succeed. "Backup Watchdog"
+  stays silent. If pre-check 2 found the raspi5 cron, its next run is green too.
+- club on the phone: open `club.furchert.ch` once from the iOS home-screen web app (standalone mode).
+  If the PIN page does not complete there, use Safari for the first login of each session.
+- Off-LAN `cloudflared access ssh` still works.
+
+**Expected behaviour:**
+- When the 24 h Access session expires inside an open single-page app (n8n editor, Open WebUI, Grafana,
+  the LiteLLM UI), its background requests get a cross-origin redirect and fail; the app looks broken
+  until a full page reload, which shows the PIN page again.
+- One-time PIN silently sends no code to an address outside the policy. Expect login attempts in the
+  Access logs, but no Allow events for strangers.
+
+**Rollback:** in Zero Trust → Access controls → Applications, delete the application or detach the
+policy from that one application. Do not edit the shared `owner-only` policy itself, because every
+application uses it. The tunnel and the apps themselves are unchanged. For `ai`, scripts keep working
+without Access once the app is gone; the headers are ignored by LiteLLM.
+
+**Follow-ups (club-assistant repo, owner commits):**
+- Its laptop red-team cases against `n8n.furchert.ch` (RT-M05 404 checks, the RT-A webhook probe) now
+  meet the Access redirect first.
+- Its docs still call n8n "SSO-protected" (`docs/05-security.md`).
+- Its n8n API scripts default to the port-forward (pre-check 3); its ai scripts send the service-token
+  headers or use the port-forward (pre-check 5).
+
+---
+
 ### Monitoring (Prometheus + Grafana)
 
 #### Status
@@ -901,6 +1534,32 @@ kubectl -n monitoring port-forward svc/kube-prometheus-stack-alertmanager 9093:9
 # Open: http://localhost:9093
 ```
 
+#### Alertmanager: two instances (#412)
+
+Two instances run on two different nodes (`replicas: 2`, `podAntiAffinity: hard`), so losing one node
+leaves one Alertmanager. Prometheus itself still runs once (#407, #299). It sends every alert to both
+instances; they agree over port 9094 (TCP and UDP) who notifies, and a silence set on one is copied to
+the other.
+
+```bash
+kubectl -n monitoring get pods -l app.kubernetes.io/name=alertmanager -o wide   # two pods, 2/2, different nodes
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
+curl -s http://localhost:9090/api/v1/alertmanagers | jq '.data.activeAlertmanagers | length'   # 2
+curl -s 'http://localhost:9090/api/v1/query?query=alertmanager_cluster_members' | jq -r '.data.result[].value[1]'   # 2 and 2
+```
+
+- **No volume.** Silences are lost when both pods are replaced at the same time.
+- **When one instance is unreachable,** `AlertmanagerClusterDown` (critical) can fire: one of two counts as
+  "half or more". Look for the node problem first.
+- **An instance that is cut off** can send a duplicate or an early "resolved" to Discord.
+- **When a node dies,** its instance stays `Terminating` and is not recreated on the third node until the
+  node is back or the pod is deleted, so one instance is left. A drain does move it to the third node.
+- **With only one schedulable node,** the second instance stays `Pending`. That is intended.
+- **Rollout:** `41_monitoring.yml`. Helm does not wait for the operator to roll the pods, so run the checks
+  above afterwards. The switch from one to two replaces the existing pod once, and its silences are lost.
+  Alerts that are already firing are probably posted to Discord once more.
+- **Rollback:** revert the PR and run `41_monitoring.yml` again.
+
 #### Prometheus Targets
 
 ```bash
@@ -914,7 +1573,9 @@ Expected UP targets:
 - `serviceMonitor/monitoring/influxdb2` → apps
 - `serviceMonitor/monitoring/mosquitto` → apps
 - `serviceMonitor/monitoring/data-service` → apps (job `data-service`, `/actuator/prometheus` — see "data-service NM-1: Cloudflare keys, scrape and alerts")
+- `serviceMonitor/monitoring/device-service` → apps (job `device-service`, Service port `metrics` 8084, `/actuator/prometheus`; HTTP 500 or 406 on the target: check `scrapeProtocols`, see `NetmonDataServiceDown`)
 - `serviceMonitor/monitoring/cert-manager` → platform (job `cert-manager`, port 9402 — see "Platform alerting (#284)")
+- `serviceMonitor/monitoring/mcp-hub` → apps (job `mcp-hub`, Service port `internal` 8084, `/metrics` — see "mcp-hub alerts (#178)")
 - `serviceMonitor/monitoring/coroot-node-agent` → monitoring (one target per gated node; none while the gate is closed)
 
 > **Note:** `kube-controller-manager`, `kube-scheduler`, and `kube-proxy` are intentionally
@@ -1009,9 +1670,15 @@ forward instead of erasing it; `0` means "never succeeded".
   success (`filterVolumesForJob` logs a warning only). The weekly manual snapshot check in the
   maintenance checklist stays for that reason.
 - The **Mac-side app-data dumps** (`scripts/backup-app-data.sh`) and the **restic repository
-  copies** (`scripts/copy-restic-repo.sh`, #91) are not covered. The Mac is not a cluster node, so
-  an automatic signal would need a new component (Pushgateway or an n8n check). It remains a
-  manual monthly check — see the maintenance checklist.
+  copies** (`scripts/copy-restic-repo.sh`, #91) report their freshness to the node since #301 (see
+  "Backup freshness and integrity signals (#301)" below); the alert rule for them is a separate
+  change in `cluster/values/kube-prometheus-stack.yaml`. Until it is live this stays a manual
+  check — see the maintenance checklist.
+- The nightly **restic integrity check** (#301) reports through the gauge
+  `homelab_backup_integrity_check_failed`, which no rule reads until `ResticIntegrityCheckFailed`
+  is live (a separate change in `cluster/values/kube-prometheus-stack.yaml`, applied with
+  `41_monitoring.yml` right after the storage rollout). Until then the only signal is the daily
+  `journalctl -t homelab-backup -p err` check — see the maintenance checklist.
 - `scripts/copy-restic-repo.sh` holds the same lock (shared) while it copies. A 03:00 run that
   starts during a copy exits on the lock collision like a manual run would; the script refuses to
   start between 02:00 and 03:44 and caps each remote command at one hour, so a copy cannot reach
@@ -1029,7 +1696,7 @@ forward instead of erasing it; `0` means "never succeeded".
 2. `ssh raspi5 "sudo /usr/local/bin/homelab-backup.sh"` — one manual run, so the `.prom` file
    exists before anything scrapes it.
 3. `ansible-playbook infra/playbooks/41_monitoring.yml` — loads the rules and rolls the
-   node-exporter DaemonSet on all 4 nodes.
+   node-exporter DaemonSet on all 3 nodes.
 
 In that order `absent()` is never true and no alert fires during the rollout. Running step 3
 before step 2 leaves a gap that lasts until the next 03:00 cron — up to about 24 hours — during
@@ -1048,6 +1715,62 @@ ssh raspi5 "cat /var/lib/node_exporter/textfile_collector/homelab-backup.prom"
 # the rules are loaded
 kubectl -n monitoring get prometheusrule kube-prometheus-stack-homelab-backups
 ```
+
+**Backup freshness and integrity signals (#301):** two more textfile signals from the `storage`
+role on raspi5.
+
+- **Nightly integrity check.** After `forget --prune`, `homelab-backup.sh` runs
+  `restic check --read-data-subset=<slice>/N` (`storage_restic_check_subset_days`, default 7;
+  `0` switches it off; the slice rotates by calendar day): every pack is read back, decrypted
+  and hash-checked once every N days. A
+  failed check does **not** fail the backup — the snapshot is already taken — but creates the
+  sticky marker `/var/lib/backup/restic-check-failed`, and `homelab_backup_integrity_check_failed`
+  (in `homelab-backup.prom`) reads 1 until you clear it. The journal line is
+  `restic check FAILED (subset …)` under `-t homelab-backup -p err`. To clear: run the full check
+  ("Integrity check" under "Backup (Restic)" with `--read-data`); only when it passes,
+  `ssh raspi5 "sudo rm /var/lib/backup/restic-check-failed"`. The gauge reads 0 only after the next
+  run: wait for 03:00 or run `ssh raspi5 "sudo /usr/local/bin/homelab-backup.sh"` (outside
+  02:00–03:44).
+- **Off-node freshness.** `/usr/local/bin/homelab-backup-mark` (installed by the role) writes
+  `homelab-backup-offnode.prom` with
+  `homelab_backup_offnode_last_success_timestamp_seconds{kind="app-data"|"restic-copy"}` (raspi5's
+  clock; `0` = never). `backup-app-data.sh` calls it over SSH after a complete, successful run (all
+  six components, so not with `--only`); `copy-restic-repo.sh` after a verified copy of the default
+  repository (not when the shrink guard trips). Both are best effort: a failed mark prints a
+  warning with the command to run later and never fails the backup. `--no-mark` skips it;
+  `--ssh-config ~/.ssh/homelab-offlan.conf` reaches raspi5 off-LAN. The metric name differs from
+  `homelab_backup_last_success_timestamp_seconds` on purpose: `ResticBackupStale` takes the `max()`
+  of that name, so a fresh Mac series under it would hide a stale restic run.
+
+**Rollout (#301, owner):** after the PR is merged, from an up-to-date checkout on `main`. Only the
+Storage play runs (`--tags storage`); stop if `--check --diff` shows changes outside its tasks.
+
+```bash
+cd ~/informatik/homelab/infrastructure && git pull
+# off-LAN: first `cloudflared access login https://ssh.furchert.ch`, then prefix every
+# ansible-playbook line with
+#   ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o ControlMaster=auto -o ControlPersist=60s"
+# and replace `ssh raspi5` with `ssh -F ~/.ssh/homelab-offlan.conf ansible@192.168.1.61`
+ansible-playbook infra/playbooks/10_base.yml -l raspi5 --tags storage --check --diff
+ansible-playbook infra/playbooks/10_base.yml -l raspi5 --tags storage
+ansible-playbook infra/playbooks/10_base.yml -l raspi5 --tags storage    # second run: changed=0
+# baseline full check once (outside 02:00-03:45), then one backup run with the new script
+ssh raspi5 "sudo restic check --read-data --repo /var/lib/backup/restic-repo --password-file /etc/restic-password"
+ssh raspi5 "sudo /usr/local/bin/homelab-backup.sh"
+ssh raspi5 "cat /var/lib/node_exporter/textfile_collector/homelab-backup.prom /var/lib/node_exporter/textfile_collector/homelab-backup-offnode.prom"
+# expect homelab_backup_integrity_check_failed 0 and both offnode kinds at 0 until the Mac scripts ran
+```
+
+Then run `./scripts/copy-restic-repo.sh` and `./scripts/backup-app-data.sh` once each and check
+that the two `kind` series carry today's time. `copy-restic-repo.sh` also works off-LAN with
+`--ssh-config ~/.ssh/homelab-offlan.conf`; a marked app-data run is LAN-only in practice, because
+off-LAN the big PVC archives need `--only`, and an `--only` run is never marked.
+
+**Rollback (#301, owner):** revert the alert rules first, then this PR. The revert also removes
+`tags: [storage]` from `10_base.yml`, so re-apply **untagged**:
+`ansible-playbook infra/playbooks/10_base.yml -l raspi5 --check --diff` (review any base,
+hardening or netmon drift), then without `--check`. Finally
+`ssh raspi5 "sudo rm -f /usr/local/bin/homelab-backup-mark /var/lib/node_exporter/textfile_collector/homelab-backup-offnode.prom /var/lib/backup/restic-check-failed"`.
 
 **`CPUThrottlingHigh` review (#68, following the 2026-08-28 auth-service/device-service CPU-limit
 changes to 1000m):** 24h throttled-CFS-period ratios — `postgres-exporter` (in the `postgresql-0`
@@ -1069,6 +1792,8 @@ All `severity: warning`, routed to Discord through the single route.
 | `FluxResourceMetricsMissing` | kube-state-metrics is up but exports no `gotk_resource_info` for a Flux kind in use | 30m |
 | `WorkloadUnavailable` | a Deployment or StatefulSet in `apps`, `platform` or `flux-system` has 0 available/ready replicas while `spec.replicas > 0` | 5m |
 | `WorkloadMissing` | one of the named workloads (list in INTERFACES.md §9) no longer exists | 15m |
+| `WorkloadScaledToZero` | a Deployment or StatefulSet in `apps`, `platform` or `flux-system` has wanted 0 replicas for an hour (forgotten scale-up after maintenance). Deliberate zeros longer than 1 h fire it by design: kill switch L3 of mcp-hub or club-mcp, a club-mcp decommission before the manifests are removed, a long `backup-app-data.sh --quiesce` run (open-webui, n8n): silence it | 1h |
+| `PersistentVolumeClaimResizeStuck` | a PVC requests more than its bound PV provides, or a resize condition (`Resizing`, `FileSystemResizePending`, `*ResizeError`) stays true; Longhorn: "Stale engines after an iscsid restart (#362)" | 15m |
 | `CertManagerCertificateExpiringSoon` | an issued Certificate expires in less than 14 days | 1h |
 | `CertManagerCertificateNotReady` | a Certificate is `Ready=False/Unknown` | 15m |
 | `CertManagerDown` | no successful scrape of the cert-manager controller | 15m |
@@ -1079,7 +1804,10 @@ Design notes:
   each Flux object into `gotk_resource_info{namespace,name,customresource_kind,ready,suspended}`
   (about 28 series). A PodMonitor on the six controllers would add thousands of series to a
   Prometheus that was already near its memory limit. Adding a Flux kind means one more
-  `groupVersionKind` entry and its plural in `kube-state-metrics.rbac.extraRules`.
+  `groupVersionKind` entry **with its own help text** and its plural in
+  `kube-state-metrics.rbac.extraRules`. kube-state-metrics (v2.12+) de-duplicates same-named
+  families with an identical HELP line and drops the later kinds' samples (kube-state-metrics#2366);
+  the first rollout exported only 3 of the 5 kinds in use and `FluxResourceMetricsMissing` fired.
 - **cert-manager** is scraped by an inline ServiceMonitor in `41_monitoring.yml`, not by the chart's
   `prometheus.servicemonitor.enabled`, which would need a `40_platform.yml` run. No Certificate exists
   today (public TLS terminates at Cloudflare), so the certificate rules stay dormant until one does.
@@ -1089,6 +1817,13 @@ Design notes:
   `41_monitoring.yml` mutes the chart alert for the same object, so one outage gives one message.
   Expected short firings: a Recreate-strategy upgrade with a slow image pull (open-webui ≈ 7 min,
   n8n) and a node reboot that evicts a single-replica pod with an RWO volume.
+- **WorkloadScaledToZero / PersistentVolumeClaimResizeStuck (#362)** come from kube-state-metrics only.
+  The resize rule joins each claim's current PV (`kube_persistentvolumeclaim_info{volumename}`, not a
+  PV's claimRef, so a retained PV of a re-created claim cannot mask it) to the cluster-scoped
+  `kube_persistentvolume_capacity_bytes` (the PV capacity grows only when the controller-side expansion
+  succeeds); its condition branch uses `kube_persistentvolumeclaim_status_condition{condition=…}`,
+  experimental in KSM v2.14. During the #359 expansion a stale Longhorn engine hung the frontend rescan for 18 minutes
+  and no alert fired.
 - **The #125 key move** also put the long-ignored KSM/node-exporter `resources` into effect (they
   had none before); KSM's memory limit is 256Mi because custom-resource-state caches every CRD.
   Prometheus' memory limit went from 1Gi to 1536Mi in the same change (RSS peaked at 1009 Mi).
@@ -1133,6 +1868,46 @@ kube-prometheus-stack <revision before the change>`, then
 `kubectl -n monitoring delete servicemonitor cert-manager` (Ansible-applied, not part of the
 release), and revert the PR so the next playbook run does not re-apply it.
 
+**mcp-hub alerts (#178):** the hub's own metrics (`docs/080-mcp-hub.md` §9.7, live since hub#90) are
+scraped by the ServiceMonitor `monitoring/mcp-hub` (`41_monitoring.yml`; Service port `internal`,
+8084, `/metrics`, 30 s, job `mcp-hub`). Rules in `additionalPrometheusRulesMap.homelab-mcp-hub`
+(tests `cluster/values/tests/mcp-hub.test.yml`), expressions verbatim from spec 080 §7.4:
+
+| Alert | Fires when | `for` |
+|-------|-----------|-------|
+| `McpHubAccountAuthExpired` | an account × capability reports `auth_expired` (one-hot `mcp_hub_account_status`) | 30m |
+| `McpHubDown` | the hub target scrapes with `up == 0`, or there is no target while `spec.replicas > 0` | 10m |
+
+- **Action for `McpHubAccountAuthExpired`:** Graph accounts re-login with `mcp-hub login <account>`
+  ("mcp-hub token store and the Outlook account (#171 onboarding)"); app-password accounts get a
+  new app password in the encrypted group vars plus playbook 59 ("mcp-hub (Flux, #170 onboarding)",
+  "mcp-hub: Gmail account (#172)"). A pod restart resets the status to `unknown` and restarts the
+  30 min.
+- **Checks for `McpHubDown`:** `kubectl -n apps get pods -l app=mcp-hub`,
+  `kubectl -n monitoring get servicemonitor mcp-hub`, the Service port name `internal`, and
+  `kubectl -n apps get networkpolicy -o custom-columns=NAME:.metadata.name,SEL:.spec.podSelector.matchLabels`
+  (no policy may select `app=mcp-hub` without admitting `monitoring` → 8084; #127).
+- **One message per outage:** while `WorkloadUnavailable` fires for `apps/mcp-hub`, an inhibit rule
+  in `41_monitoring.yml` mutes `McpHubDown` and the chart's `TargetDown` for job `mcp-hub`; while
+  only the scrape fails (pod available), a second rule lets `McpHubDown` mute `TargetDown` for the
+  job. The `equal` lists are empty on purpose: the absent() branch of `McpHubDown` carries only
+  `job="mcp-hub"`. `KubePodCrashLooping` / `KubePodNotReady` (pod-level) are not muted.
+- **Planned stop with replicas left at 1:** silence `WorkloadUnavailable`, `McpHubDown` and
+  `TargetDown` for the hub. A scale to 0 (kill switch L3) needs no silence for the first hour; if it
+  lasts longer, silence `WorkloadScaledToZero` for `apps/mcp-hub`.
+- **Rollout (owner):** playbook 41 after merge, from an up-to-date main checkout. It upgrades the
+  release (rules) before it applies the ServiceMonitor; if the run aborts in between,
+  `McpHubDown` fires after 10 min (a true signal). Verify: `up{job="mcp-hub"} == 1`,
+  `count(mcp_hub_account_status)` = 6 × the configured account × capability pairs (24 today),
+  `kubectl -n monitoring get prometheusrule kube-prometheus-stack-homelab-mcp-hub`, no `McpHub*`
+  alert firing, and the inhibit rules loaded: `alertmanager_config_last_reload_successful == 1`
+  **and** `alertmanager_config_last_reload_success_timestamp_seconds` later than the playbook run
+  (a config the operator rejects leaves the old one running with the gauge still 1). Never print
+  the generated Alertmanager config; it holds the Discord webhook.
+- **Rollback:** `helm -n monitoring rollback kube-prometheus-stack <revision before the change>`,
+  `kubectl -n monitoring delete servicemonitor mcp-hub` (Ansible-applied), revert the PR. Do this
+  **before** rolling the hub back below hub#90, or the 404 on `/metrics` fires `McpHubDown`.
+
 ### coroot-node-agent (NM-2)
 
 eBPF egress/east-west visibility for the network-monitoring Epic (#114). Contract:
@@ -1145,13 +1920,13 @@ in `monitoring` (`privileged: true`, `hostPID: true`, host mounts `/sys/fs/cgrou
 | DaemonSet, headless Service, ServiceMonitor, NetworkPolicy (ingress only from Prometheus on TCP 80) | `cluster/monitoring/coroot-node-agent/`, applied by `41_monitoring.yml` (no Helm chart; the chart is stale) |
 | Alert rules `NetmonNewExternalDestination`, `CorootNodeAgentDown` | `cluster/values/kube-prometheus-stack.yaml` → `additionalPrometheusRulesMap.homelab-netmon-egress` |
 | Image | `ghcr.io/coroot/coroot-node-agent:1.35.10@sha256:…` (index digest in the manifest comment; bumped by hand) |
-| Spike gate | node label `homelab.furchert.ch/coroot-node-agent=enabled`, managed by `41_monitoring.yml` from `coroot_node_agent_nodes` (default: all four nodes `[raspi5, mba1, mba2, raspi4]` since 2026-09-25) |
+| Spike gate | node label `homelab.furchert.ch/coroot-node-agent=enabled`, managed by `41_monitoring.yml` from `coroot_node_agent_nodes` (default: all three nodes `[raspi5, mba1, mba2]`; raspi4 was in the list from 2026-09-25 until it left the cluster on 2026-12-12) |
 
 **The gate.** The DaemonSet only schedules on labelled nodes. `41_monitoring.yml` labels exactly
 the nodes in `coroot_node_agent_nodes` and **removes** the label from every other node, so the
 play variable is the source of truth: nodes missing from the list lose the label on the next run.
-The default covers all four nodes, `[raspi5, mba1, mba2, raspi4]`, since 2026-09-25. raspi5 and
-mba1 ran the spike, mba2 joined on 2026-09-24, and raspi4 joined on 2026-09-25. With an empty list
+The default covers all three nodes, `[raspi5, mba1, mba2]` (raspi4 joined on 2026-09-25 and left the
+cluster on 2026-12-12). raspi5 and mba1 ran the spike, mba2 joined on 2026-09-24. With an empty list
 (`-e '{"coroot_node_agent_nodes": []}'`) the DaemonSet runs 0 pods and neither rule fires.
 
 **Memory options (researched 2026-09-24 against the v1.35.10 source; none applied).** The startup
@@ -1182,8 +1957,7 @@ required; the spike on mba1 is what proves that.
 `:80` listener as `/metrics`, and v1.35.10 has no flag to turn it off. The NetworkPolicy admits
 only Prometheus from the pod network, but Kubernetes always admits traffic from the pod's own node.
 Host processes and hostNetwork pods on an agent node can therefore still fetch profiles and heap
-dumps, or burn CPU with `/debug/pprof/profile?seconds=N`. That includes Home Assistant, which has
-`hostNetwork: true` and no node pin. **The owner accepted this residual risk on 2026-09-24 (#118).**
+dumps, or burn CPU with `/debug/pprof/profile?seconds=N`. **The owner accepted this residual risk on 2026-09-24 (#118).**
 It is homelab-only, and the agent has no external exposure. Revisit it if either alternative
 becomes available:
 - a `/metrics`-only reverse-proxy sidecar with the agent bound to `127.0.0.1`, which adds a new pinned image and needs approval;
@@ -1270,8 +2044,8 @@ becomes available:
    Expect a startup peak of about 500–700 MiB on mba2's t2 kernel, and watch for OOMKilled during
    the first 5 minutes.
 
-   **raspi4 joined on 2026-09-25**, after 12 h of mba2 observation. The gate now covers all four
-   nodes. The plan's further 24 h of mba2 observation was shortened to 12 h on the lead's
+   **raspi4 joined on 2026-09-25**, after 12 h of mba2 observation. The gate then covered all four
+   nodes (three since 2026-12-12). The plan's further 24 h of mba2 observation was shortened to 12 h on the lead's
    recommendation (mba2 flat at 332 MiB steady / 349 MiB peak, 0 restarts). The owner decision is
    Dominic's merge of PR #167 (2026-09-25). Evidence from the 2026-09-25 morning check:
 
@@ -1310,31 +2084,199 @@ and `TargetDown`.
 
 ---
 
+### Mosquitto broker access (homelab#122)
+
+Two layers, both in playbook 50: phase 0 makes the broker reachable from inside the cluster only, phase 1
+(below) requires a broker user with a password and enforces per-user topic ACLs. Phase 0:
+
+- The Service `apps/mosquitto` is `ClusterIP` (variable `mosquitto_service_type`, default `ClusterIP`), so k3s
+  ServiceLB no longer publishes 1883 on the node IPs.
+- The hardening role deletes the old UFW rule `allow 1883/tcp from <LAN>` on every node. Removing the port from
+  `hardening_ufw_lan_ports` alone would leave the existing rule in place.
+
+In-cluster clients keep working: device-service and mosquitto-exporter use `mosquitto.apps.svc.cluster.local:1883`,
+and Home Assistant (`hostNetwork: true` with `dnsPolicy: ClusterFirstWithHostNet`) resolves the same name (in-cluster HA removed 2026-12-12).
+
+#### Phase 0: pre-checks (owner, before the playbook runs)
+
+1. **Home Assistant MQTT integration.** In Home Assistant: Settings → Devices & services. If no MQTT integration
+   exists, nothing to do. If one exists and its broker is a node or LoadBalancer IP (`192.168.1.x`), change the
+   broker to `mosquitto.apps.svc.cluster.local`, port 1883, first; a node IP stops answering after phase 0.
+   Note the result in homelab#122, because phase 1 then needs a `homeassistant` broker user.
+2. **LAN clients of the broker (NM-3).** List the LAN addresses that connected to 1883 in the last 14 days:
+
+   ```bash
+   kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -d data_service -c \
+     "select src_ip, node, max(peak_connections) as peak, max(window_start) as last_seen
+        from netmon.lan_connection_snapshots
+       where dport = 1883 and window_start > now() - interval '14 days'
+       group by 1, 2 order by 1, 2"
+   ```
+
+   `10.42.0.0/16` is in-cluster traffic and stays. Every other `src_ip` loses access with phase 0. Identify
+   each one (the ESP32 terrarium controllers are expected and are offline today; anything else is a consumer
+   to move into the cluster or to cover in a later phase) before running the playbooks.
+
+#### Phase 0: apply (owner)
+
+```bash
+# 1. Service -> ClusterIP (k3s removes the svclb pods for mosquitto)
+ansible-playbook infra/playbooks/50_apps_infra.yml
+# 2. Delete the UFW rule on every node (one node first if you prefer: add -l raspi5)
+ansible-playbook infra/playbooks/10_base.yml --tags hardening
+```
+
+If step 1 fails because the API server rejects the in-place type change, delete the Service once and re-run:
+`kubectl -n apps delete svc mosquitto && ansible-playbook infra/playbooks/50_apps_infra.yml`.
+A second run of either playbook reports no change for these tasks.
+
+#### Phase 0: verify
+
+```bash
+kubectl -n apps get svc mosquitto -o jsonpath='{.spec.type}{"\n"}'          # ClusterIP
+kubectl -n kube-system get pods -o name | grep svclb-mosquitto || echo "no svclb pods"
+for n in raspi5 mba1 mba2; do ssh "$n" 'sudo ufw status | grep -w 1883 || echo "no 1883 rule"'; done
+kubectl -n apps logs deploy/device-service --tail=200 | grep -i mqtt | tail -5   # still connected
+# from the Mac on the LAN: the broker no longer answers on a node IP
+nc -vz -w 3 192.168.1.61 1883 || echo "closed (expected)"
+```
+
+Prometheus target `serviceMonitor/monitoring/mosquitto` stays up (the exporter connects in-cluster).
+
+#### Phase 0: rollback
+
+`ansible-playbook infra/playbooks/50_apps_infra.yml -e mosquitto_service_type=LoadBalancer` restores the LAN
+LoadBalancer. The UFW rule is deliberately not restored by the role; re-add it by hand only if a LAN client
+must reach the broker before phase 1: `sudo ufw allow from 192.168.1.0/24 to any port 1883 proto tcp`.
+
+#### Phase 1: broker authentication
+
+Playbook 50 runs the broker with `allow_anonymous false`, a `password_file` and an `acl_file` on the official
+`eclipse-mosquitto` image (no plugin). Broker users:
+
+| User | Client | Password (SOPS) | ACL |
+|---|---|---|---|
+| `backend` | device-service (sends client id `device-service`; the broker uses the username, see below) | `device_service_mqtt_password` (59 writes the same value to `device-service-secrets/mqtt-password`) | read `terra1/#`, `terra2/#`; readwrite `terraGeneral/#`, `javaBackend/mqtt/status`; write `+/+/man` |
+| `exporter` | mosquitto-exporter (env `MQTT_USER`/`MQTT_PASS` from Secret `mosquitto-exporter-mqtt`) | `mosquitto_exporter_mqtt_password` | read `$SYS/#` |
+| `homeassistant` | Home Assistant, only if its MQTT integration is used | `mosquitto_homeassistant_mqtt_password` (optional) | the pattern lines only: `homeassistant/#` (its discovery prefix) and read `terraGeneral/#` |
+| `terra1`, `terra2` (one per entry of `mosquitto_devices`) | the ESP32 terrarium controllers (phase 2, route 2b) | `mosquitto_terra1_mqtt_password`, `mosquitto_terra2_mqtt_password` | the pattern lines only: own `<id>/#`, read `terraGeneral/#` |
+
+The pattern lines `readwrite %u/#` and `read terraGeneral/#` give every user its own prefix; they are the
+device contract for per-device users (spec 053, phase 2). The ACL lives in `mosquitto_acl` in the playbook.
+Home Assistant gets only those pattern lines: `homeassistant/#` and read on `terraGeneral/#`, not the device
+topics (`terra1/#`, …) or other prefixes (e.g. `shellies/#`). If it needs more, add explicit
+`user homeassistant` lines to `mosquitto_acl`. A new device (e.g. `terra3`) needs a `topic read terra3/#`
+line for `backend` and the topic in device-service's `app.mqtt.topics`; phase 2 generates the backend lines
+from `mosquitto_devices`.
+
+The listener sets `use_username_as_clientid true`: the broker uses each client's username as its client id, so
+no client can take over another client's session by sending its id. Each broker user therefore holds one
+connection at a time; a second CONNECT with the same username replaces the first. That matches every client
+(device-service runs one replica with `maxSurge: 0` and clean sessions, device-service#113; one exporter, one
+Home Assistant). Never test with the `backend` or `exporter` credentials while device-service or the exporter
+runs: the test would disconnect them.
+
+How it is built:
+- `files/mosquitto-passwd.py` turns the SOPS passwords into Mosquitto `$7$` lines (PBKDF2-HMAC-SHA512,
+  100 000 iterations, 64-byte hash). It runs on the controller and reads the passwords on stdin, never in
+  argv. The 12-byte salt is PBKDF2-HMAC-SHA512 of the password and the username, at the same cost as the
+  hash, so the same password renders the same line and a second run changes nothing, and the salt is no
+  shortcut for testing a password guess. Mosquitto 2.1 accepts only 12- or 64-byte salts.
+- Secret `mosquitto-auth` (key `passwd`) and ConfigMap `mosquitto-acl` (key `acl`) come from one projected
+  volume, mounted file by file with `subPath` at `/mosquitto/secrets/passwd` and `/mosquitto/secrets/acl`,
+  mode 0440, group 1883 (`fsGroup`). Mosquitto opens both files as uid 1883 after reading `mosquitto.conf`.
+  Mosquitto 2.1 opens them with `O_NOFOLLOW`, and Secret/ConfigMap volume files are symlinks
+  (`..data/…`), so a plain directory mount fails with `Unable to open pwfile`; `subPath` bind-mounts the
+  resolved file. Deployments rolled out before this change keep an unused `/mosquitto/auth` directory
+  mount (the playbook patches, it does not replace); remove it once with
+  `kubectl -n apps delete deployment mosquitto` followed by a playbook-50 run (PVC, Service and Secrets stay).
+- The pod annotation `checksum/config` rolls the broker when the config, a password or the ACL changes; the
+  exporter has its own `checksum/credentials`. Each rollout drops device-service's MQTT connection for a few
+  seconds; it reconnects by itself.
+
+##### Phase 1 enable order (owner, own day, not the plan-10 database window)
+
+Pre-check, before step 2: list the clients that use the broker today. Every client without a broker user
+is refused from step 2 on. The broker's current config logs errors only (a multi-value `log_type` line in
+2.1 applies just its first value), so read the open connections instead and map them to pods:
+
+```bash
+# peer IPs with an established connection to 1883, then the pod behind each IP
+kubectl -n apps exec deploy/mosquitto -- netstat -tn \
+  | awk '$4 ~ /:1883$/ && $6 == "ESTABLISHED" {sub(/:[0-9]+$/, "", $5); print $5}' | sort | uniq -c
+kubectl get pods -A -o wide --request-timeout=10s | grep -wF -e <ip1> -e <ip2>
+```
+
+This sees only clients connected at that moment; the NM-3 query in "Phase 0: pre-checks" covers LAN sources
+over 14 days. After step 2 the new config logs every connection: `kubectl -n apps logs deploy/mosquitto |
+grep "New client connected"` (refused clients show up as "not authorised").
+
+Expected: `device-service` (user `backend`), the exporter (anonymous today, `exporter` after step 2) and,
+if its integration is used, Home Assistant. Decide on anything else first (give it a user and ACL lines, or
+accept that it stops). The terrarium ESP32s are offline today and get their own users in phase 2 (spec 053,
+homelab#377); they cannot connect between this phase and their firmware update.
+
+1. SOPS: set a final strong `device_service_mqtt_password` and a new `mosquitto_exporter_mqtt_password`
+   (each `openssl rand -base64 32`, different values; the play asserts ≥ 24 characters). Add
+   `mosquitto_homeassistant_mqtt_password` only if Home Assistant uses MQTT, and then set the same user and
+   password in its MQTT integration.
+2. `ansible-playbook infra/playbooks/50_apps_infra.yml` — the broker restarts with authentication.
+3. `ansible-playbook infra/playbooks/59_app_services.yml` — device-service's Secret gets the vault value.
+4. `kubectl -n apps delete pod -l app=device-service` — device-service reads the password only at start.
+   If the vault value did not change in step 1, steps 3 and 4 can be skipped: Paho reconnects with the
+   unchanged password.
+
+The same order applies to every later password rotation. Between steps 2 and 4 device-service cannot
+connect (no telemetry, no control); the terrarium devices keep their last state.
+
+- Do not change `device_service_mqtt_password` again until the device-service database window (homelab#153)
+  is done: that window runs 59 and restarts device-service, so a vault value that 50 has not applied yet
+  would lock device-service out of the broker. Every later rotation is vault → 50 → 59 → pod delete in one
+  sitting.
+- The first 59 run after homelab#327 also activates homelab#163. Run the #163 verification query ("App
+  database CONNECT restriction") right after step 3 if this is that run.
+
+##### Phase 1 verify
+
+```bash
+kubectl -n apps logs deploy/mosquitto --tail=50 | grep -i -E "error|warn|denied|not authorised" || echo "no errors"
+kubectl -n apps exec deploy/mosquitto -- sh -c 'stat -c "%F %U:%G %a %n" /mosquitto/secrets/passwd /mosquitto/secrets/acl && grep -cF ":\$7\$" /mosquitto/secrets/passwd'   # expect "regular file", not "symbolic link"
+# anonymous CONNECT is refused (expect "not authorised", rc 5)
+kubectl -n apps exec deploy/mosquitto -- mosquitto_pub -h localhost -t test/anon -m x; echo "rc=$?"
+# device-service is connected again
+kubectl -n apps logs deploy/device-service --tail=200 | grep -i mqtt | tail -5
+# exporter: broker_connection_up 1 (Prometheus target serviceMonitor/monitoring/mosquitto up)
+kubectl -n apps port-forward svc/mosquitto-metrics 9234:9234 & sleep 2; curl -s localhost:9234/metrics | grep -E "^broker_(connection_up|uptime)"; kill %1
+```
+
+A second run of playbook 50 reports no change for the Mosquitto tasks (deterministic hashes, unchanged
+checksum annotation).
+
+##### Phase 1 rollback
+
+`ansible-playbook infra/playbooks/50_apps_infra.yml -e mqtt_auth_enabled=false` restores anonymous access
+(`allow_anonymous true`, no password or ACL file) on the same image. The `mosquitto-auth` and
+`mosquitto-exporter-mqtt` objects, the volume and the exporter env stay; they are unused in this mode and
+the clients keep working (credentials are accepted without a password file). The next normal run of 50
+re-enables authentication.
+
+#### Phase 2: device users (route 2b, spec 053)
+
+Each device in `mosquitto_devices` is a broker user with its own SOPS password; the play asserts every key
+(`openssl rand -base64 32`, unique). The device contract (client id = username = device id, own subtree
+only, backoff on refused CONNECT, password in NVS) is spec 053 §4; the firmware work is homelab#377. Adding,
+rotating and revoking a device: spec 053 §5. Each change is one run of playbook 50 (the broker restarts and
+all sessions reconnect). Until the firmware is flashed, the device users exist but nothing connects with them.
+
+The device users fall under the phase 1 listener option `use_username_as_clientid`: a device's session id is
+always its username, so a device cannot take over another client's session.
+
 ### Home Assistant
 
-#### Deploy/Redeploy
-
-```bash
-ansible-playbook infra/playbooks/51_homeassistant.yml
-```
-
-#### Access
-
-Home Assistant uses `hostNetwork: true` and listens directly on node IP port 8123.
-
-```bash
-# Find node running HA
-kubectl get pod -n homeassistant -o wide
-
-# Port-forward from remote
-ssh -fN -L 8123:<node-ip>:8123 ansible@raspi5
-
-# Access: http://localhost:8123
-```
-
-#### Upgrade
-
-Bump `chart_version` in `cluster/values/home-assistant.yaml`, then re-run playbook.
+Removed from the cluster on 2026-12-12: the `home-assistant` Helm release and the `homeassistant`
+namespace are gone, and `51_homeassistant.yml` and `cluster/values/home-assistant.yaml` were deleted. A separate
+install outside the cluster replaces it. The optional `homeassistant` MQTT user in `50_apps_infra.yml` stays for
+that external install (inactive while `mosquitto_homeassistant_mqtt_password` is unset).
 
 ---
 
@@ -1377,11 +2319,81 @@ n8n's TypeORM migrations against its SQLite database are forward-only in practic
 runbook below before upgrading, and never point an older image at a database a newer image has
 already migrated.
 
-> **Note:** n8n 2.36.8's `/rest/settings` reports `sso.oidc.loginEnabled: false` /
-> `enterprise.oidc: false` even though env-managed OIDC (`N8N_SSO_MANAGED_BY_ENV`,
-> `N8N_SSO_OIDC_*`) is applied and the n8n log shows "OIDC login is enabled — applying OIDC SSO
-> env vars" — the OIDC login button appears to be gated by an unlicensed enterprise feature flag.
-> This was not verified end-to-end; verify with an actual login attempt before relying on it.
+> **Note:** n8n has no single sign-on: OIDC is an enterprise feature that the community edition does not
+> unlock (owner confirmed 2026-10-22, `/rest/settings` reports `enterprise.oidc: false`). The OIDC
+> variables were therefore removed from the Deployment (#383). The owner signs in with a local n8n
+> account; hardening of that login is tracked in #121 and #280. Post-upgrade smoke tests use the local
+> account.
+
+#### Pinned defaults (#342)
+
+`cluster/apps/n8n/deployment.yaml` sets these values explicitly (owner decision 2026-11-07), so a later
+n8n release cannot change them silently. The n8n 2.46.4 startup log flags each of the last six as a
+default or name that changes in a future version.
+
+| Variable | Value | Reason |
+|----------|-------|--------|
+| `N8N_DIAGNOSTICS_ENABLED` | `false` | Telemetry off (default `true`). |
+| `N8N_UNVERIFIED_PACKAGES_ENABLED` | `true` | Today's default; becomes `false`. |
+| `N8N_RUNNERS_MODE` | `internal` | Today's default. Internal mode itself is deprecated, so its startup warning stays until the task runner moves to an external launcher. |
+| `N8N_RUNNERS_TASK_TIMEOUT` | `300` (seconds) | Today's default; drops to 60. |
+| `N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES` | `2147483648` (2 GiB) | Today's default; drops to 256 MiB. |
+| `N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES` | `5000` | Today's default; drops to 1000. |
+| `N8N_WEBHOOK_URL` | `https://n8n.furchert.ch/` | Replaces the deprecated `WEBHOOK_URL`; base URL of production and test webhooks. |
+
+Playbook 52 patches the live Deployment (strategic merge), which adds env entries but never removes
+one. After the first 52 run with this manifest the live pod still carries the old `WEBHOOK_URL` next to
+`N8N_WEBHOOK_URL` (same value, harmless, n8n prefers the new one). Keeping both works.
+
+Optional cleanup (removes the deprecation warning, costs one more n8n restart of about 4 min). First
+confirm that `N8N_WEBHOOK_URL` is live; the command must print `https://n8n.furchert.ch/`:
+
+```bash
+kubectl -n apps get deploy n8n -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="N8N_WEBHOOK_URL")].value}'
+kubectl -n apps set env deployment/n8n WEBHOOK_URL-   # only after the check above printed the URL
+```
+
+Never drop `WEBHOOK_URL` before 52 has added `N8N_WEBHOOK_URL`: with neither set, n8n builds webhook
+URLs as `https://n8n.furchert.ch:5678/` and re-registers external webhooks (Telegram) with that URL.
+
+---
+
+### Open WebUI
+
+Deployed by `54_club_assistant.yml`; image updates and backups: see
+[Backup & rollback](#backup--rollback-for-image-updates-open-webui-litellm-n8n-postgresql-cloudflared).
+
+#### Pinned defaults (#342)
+
+Open WebUI runs with `ENABLE_PERSISTENT_CONFIG=false`: the Deployment env is the source of truth, and an
+Admin-panel change to one of these settings lasts only until the next pod restart.
+`cluster/apps/open-webui/deployment.yaml` sets (owner decision 2026-11-07):
+
+| Variable | Value | v0.13.0 default (before v0.13.0) | Meaning |
+|----------|-------|----------------------------------|---------|
+| `CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS` | `512` | 1024 (256) | Tool-call rounds per chat response; `-1` = unlimited. |
+| `SUBAGENTS_MAX_CONCURRENT` | `30` | unlimited (20) | Foreground sub-agents running at once. |
+| `SUBAGENTS_MAX_ASYNC` | `30` | unlimited (20) | Background sub-agents running at once. |
+| `SUBAGENTS_MAX_ITERATIONS` | `50` | unlimited (30) | Tool-call rounds per sub-agent. |
+| `SUBAGENTS_MAX_OUTPUT` | `50000` | unlimited (30000) | Characters of a sub-agent result passed back; longer results are truncated. |
+| `ENABLE_NOTIFICATIONS` | `false` | `true` | Notification inbox off. |
+| `ENABLE_COMMENTS` | `false` | `false` | Comments off (pinned at the default). |
+| `CORS_ALLOW_ORIGIN` | `https://club.furchert.ch` | `*` | Browser CORS and socket.io allowed origins. |
+
+Sub-agents are off by default (`ENABLE_SUBAGENTS=false`); the `SUBAGENTS_MAX_*` limits apply once an
+admin enables them. With the CORS pin, a browser session through `kubectl port-forward`
+(origin `http://localhost:…`) loses its socket.io connection (streaming, event dialogs); use
+`https://club.furchert.ch`. Server-side callers (n8n, the club pipe) send no `Origin` header and are not
+affected.
+
+Accepted defaults (owner decision 2026-11-07):
+
+- **Tool Creation stays on.** v0.13.0 enables the builtin "Tool Creation" per model by default: in a chat
+  with native function calling, the model can save a workspace Python tool, and saving runs the module on
+  the server (the container runs as UID 0, see the SECURITY DEVIATION block in the manifest).
+- **The workspace-tools user permission stays off** (`USER_PERMISSIONS_WORKSPACE_TOOLS_ACCESS`, default
+  `false`), so only admins (and members of a group granted Workspace → Tools access) can create tools
+  this way.
 
 ---
 
@@ -1421,30 +2433,99 @@ ansible-playbook infra/playbooks/53_litellm.yml -e litellm_config_change_ack=<sh
 The ack goes on the command line only, never into inventory/group_vars. A playbook run with an
 unchanged config needs no ack.
 
+#### SSO roles
+
+LiteLLM derives a user's role from auth-service on every SSO login (#164): the
+`GENERIC_ROLE_MAPPINGS_*` env in `cluster/apps/litellm/deployment.yaml` maps the userinfo claim
+`role` = `ADMIN` to `proxy_admin` and every other user to `internal_user_viewer`, and LiteLLM writes
+that role to the user's row in its database. Club members need no LiteLLM role: Open WebUI, n8n and
+the club scripts call the LLM routes with virtual keys, which every role may use. So LiteLLM admin =
+auth-service `ADMIN` — before the first apply, check that `/dashboard/auth` on furchert.ch lists only
+the owner as `ADMIN`.
+
+- **Stale rows:** a user's row changes only at their next SSO login, and users who only own virtual
+  keys may never sign in again. After the first apply, open `https://ai.furchert.ch/ui` → Internal
+  Users and set every row except the owner's to `internal_user_viewer`.
+- **Break-glass:** the LiteLLM login form (`https://ai.furchert.ch/fallback/login`, behind the Access
+  application once #121 is applied; in-cluster via `kubectl -n apps port-forward svc/litellm 4000:4000`)
+  accepts username `admin` with the master key as password
+  (`UI_USERNAME`/`UI_PASSWORD` unset) and grants `proxy_admin`; the master key also works on the API.
+  Check that this login works before the first apply.
+- **Rollback:** the playbook's apply never removes env entries, so deleting them from the manifest is
+  not enough. With the owner's go:
+  `kubectl -n apps set env deploy/litellm GENERIC_ROLE_MAPPINGS_ROLES- GENERIC_ROLE_MAPPINGS_GROUP_CLAIM- GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE-`
+  and then set roles by hand in Internal Users.
+- **Upgrades:** the three env names exist only in LiteLLM's code (`litellm/proxy/management_endpoints/ui_sso.py`,
+  `_setup_role_mappings`), not in its docs. Check that they still exist in the new tag before bumping.
+  Add or remove the three together: a malformed `GENERIC_ROLE_MAPPINGS_ROLES`, an invalid
+  `GENERIC_ROLE_MAPPINGS_DEFAULT_ROLE` or `ROLES` without `GROUP_CLAIM` makes every SSO login fail
+  (use break-glass).
+
 #### Verify
 
 ```bash
 kubectl get pods -n apps -l app=litellm
 kubectl get secret litellm-secrets -n apps
 
-# Full smoke test (requires LITELLM_MASTER_KEY)
+# Full smoke test (requires LITELLM_MASTER_KEY). Through ai.furchert.ch also set the Access
+# service token (see "Cloudflare Access for grafana, n8n, club, ai and ssh (#121)"):
 LITELLM_BASE_URL=https://ai.furchert.ch LITELLM_MASTER_KEY=sk-... \
+  CF_ACCESS_CLIENT_ID=<id>.access CF_ACCESS_CLIENT_SECRET=<secret> \
   ./scripts/smoke-test-litellm.sh
+# Without a service token: through the in-cluster Service
+kubectl -n apps port-forward svc/litellm 4000:4000 &
+LITELLM_BASE_URL=http://localhost:4000 LITELLM_MASTER_KEY=sk-... ./scripts/smoke-test-litellm.sh
 ```
 
 #### Upgrade
 
-1. Update image tag in `cluster/apps/litellm/deployment.yaml` to new pinned version
-2. Check [LiteLLM release notes](https://github.com/BerriAI/litellm/releases) — avoid known malicious versions (e.g., 1.82.7, 1.82.8)
-3. Re-run: `ansible-playbook infra/playbooks/53_litellm.yml`
-4. Confirm: `kubectl rollout status deployment/litellm -n apps`
+Pull request:
 
-> **Why step 4 matters:** the playbook's own rollout-wait task ("LiteLLM Rollout warten") polls
-> `status.availableReplicas == spec.replicas`, which is already true from the *old* pod under the
-> Deployment's default `RollingUpdate` strategy — it does not gate on the new pod actually coming
-> up. The playbook can report success while the old image is still serving. Always confirm the
-> new image landed with `kubectl -n apps rollout status deploy/litellm --timeout=10m` rather than
-> trusting the playbook's "changed" result alone.
+1. Read the [release notes](https://github.com/BerriAI/litellm/releases) and the
+   [security advisories](https://github.com/BerriAI/litellm/security/advisories) for every version in
+   between. Never use 1.82.7, 1.82.8 or 1.107.0 (malicious releases).
+2. Check that the `GENERIC_ROLE_MAPPINGS_*` env names still exist in the new tag (see "SSO roles").
+3. Resolve the multi-arch index digest and verify its signature. Releases since 2026-11-15 are signed
+   keyless by the vendor's release workflow:
+
+   ```bash
+   cosign verify \
+     --certificate-identity https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     ghcr.io/berriai/litellm-non_root@sha256:<index digest>
+   ```
+
+4. Update the `image:` line in `cluster/apps/litellm/deployment.yaml` and the comment above it.
+
+Rollout (owner):
+
+1. Save the pod logs if they are still needed: the rollout replaces the pod.
+2. Back up the `litellm` database ("Backup & rollback for image updates" → "LiteLLM (Postgres `litellm`
+   database)"). The virtual keys, budgets and spend live only there, and migrations are forward-only.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`, then `kubectl -n apps rollout status deploy/litellm`.
+   Since v1.108 a failed migration ends the container with `Database migration cannot proceed` or
+   `Database setup failed` in its log; the old pod keeps serving, and the playbook's wait times out.
+4. Run the smoke test ("Verify" above) and one chat in Open WebUI.
+
+Rollback: never start an older image on the migrated database.
+
+1. Revert the version change on `main`, update the checkout and check that the `image:` line names the old
+   version.
+2. Restore the backup ("Restore paths" → LiteLLM in the same runbook), but leave out the last command, the
+   scale to 1: the Deployment still has the new image, which would migrate the restored database again.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`: it sets the old image and `replicas: 1` together, so
+   the old version is the first to start on the restored database.
+
+Coming from v1.102: an exhausted budget now answers HTTP 422 instead of 429. Clients that relied on 429
+need `litellm_settings.budget_exceeded_status_code: 429` in the config.
+
+The `litellm-non_root` image ends with the 1.110 line. Later versions ship as `berriai/litellm` with
+another uid (65532) and entrypoint: change the image name, `runAsUser` and `runAsGroup` together.
+
+> **Rollout wait:** the playbook's rollout-wait task ("LiteLLM Rollout warten") uses the
+> `kubectl rollout status` conditions (#58) except its progress-deadline check: new spec observed,
+> every replica updated, no old pod left, every updated pod available. It waits up to 900 s (image pull plus the 10-min startupProbe
+> budget) and fails after that while the rollout itself continues; step 4 stays as the final check.
 
 ---
 
@@ -1520,6 +2601,47 @@ kubectl -n apps get pods -l app=data-service
 
 Backups need no change: `scripts/backup-app-data.sh` reads the database list at runtime, so `data_service` is dumped automatically.
 
+#### data-service NetworkPolicy (#127)
+
+`cluster/apps/data-service/networkpolicy.yaml` admits TCP 8082 only from:
+- the furchert-ch pods (`app: furchert-ch`), which use the netmon read API;
+- the kube-prometheus-stack Prometheus pods, which scrape `/actuator/prometheus`.
+
+It restricts ingress only, so the collectors' egress is not affected. Node-local traffic is always admitted: kubelet probes, `kubectl port-forward`, and host processes or hostNetwork pods on data-service's node. Flux (Kustomization `apps`, prune) applies the file on merge and removes it on revert.
+
+The selectors depend on labels and a port that live in other repos:
+- `app: furchert-ch` in furchert-ch `k8s/deployment.yaml`;
+- `app: data-service` and containerPort 8082 in data-service `k8s/deployment.yaml`.
+
+A label or port change there, or a new caller of data-service, needs this policy updated in the same change.
+
+Do not merge or reconcile it during a k3s upgrade window: the upgrade changes the embedded policy controller. Re-run the matrix after an upgrade.
+
+**Before merge (home network or tunnel context):**
+
+```bash
+kubectl -n apps get pods -l app=furchert-ch --show-labels                      # exactly 1 pod
+kubectl -n monitoring get pods -l app.kubernetes.io/name=prometheus,operator.prometheus.io/name=kube-prometheus-stack-prometheus   # exactly 1 pod
+# Positive control for the negative test below: must print {"status":"UP"...}
+kubectl -n apps run np-test --restart=Never --image=busybox:1.37.0 -- wget -T 5 -qO- http://data-service.apps.svc.cluster.local:8082/actuator/health
+kubectl -n apps wait --for=jsonpath='{.status.phase}'=Succeeded pod/np-test --timeout=60s; kubectl -n apps logs np-test; kubectl -n apps delete pod np-test
+```
+
+**After merge (verification matrix):**
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | `flux reconcile kustomization apps --with-source`, then `kubectl -n apps get networkpolicy data-service` | exists |
+| 2 | `kubectl -n apps exec deploy/furchert-ch -- wget -qO- -T 5 http://data-service.apps.svc.cluster.local:8082/actuator/health` | `{"status":"UP"...}` |
+| 3 | furchert.ch `/dashboard/network` (ADMIN) | data loads |
+| 4 | Grafana Explore: `up{job="data-service"}` | 1 |
+| 5 | Same `np-test` pod as above, but wait with `--for=jsonpath='{.status.phase}'=Failed` | wait succeeds: `wget` failed (timeout or connection refused); logs show the error |
+| 6 | `kubectl -n apps delete pod -l app=furchert-ch` (furchert.ch is down for a few seconds, replicas 1); wait for Ready; repeat #2 and #3 | still works. kube-router lets connections that were already open continue, so this proves new pod IPs are admitted |
+| 7 | after 15 min: `min_over_time(up{job="data-service"}[15m])` | 1 |
+| 8 | `kubectl -n apps get pods -l app=data-service` | Ready, restart count unchanged |
+
+**Rollback:** revert the PR. Flux prunes the policy within 10 minutes, or immediately with `flux reconcile kustomization apps --with-source`. Emergency: `flux suspend kustomization apps && kubectl -n apps delete networkpolicy data-service`, merge the revert, run `flux reconcile source git flux-system` (so the resume does not re-apply the old revision), then `flux resume kustomization apps`. Confirm `flux get kustomizations apps` shows it resumed: the Flux sync alert skips suspended Kustomizations.
+
 ### data-service NM-1: Cloudflare keys, scrape and alerts
 
 NM-1 (#116) adds the Cloudflare GraphQL Analytics credentials to `data-service-secrets`, a ServiceMonitor for data-service and the `homelab-netmon` alert rules. Contract: `docs/060-network-monitoring.md` §4.1, §4.2, §7.1, §9.
@@ -1568,7 +2690,7 @@ curl -s 'http://localhost:9090/api/v1/rules' | jq '.data.groups[] | select(.name
 
 | Threshold | Collectors | Cadence (§4.1) |
 |-----------|------------|----------------|
-| `26h` | `blocklists`, `retention` | daily |
+| `26h` | `blocklists`, `retention` (daily), `webanalytics-rollup` (twice daily, 01:12 and 07:30 Europe/Zurich; homelab#350) | daily |
 | `3h` | `egress` | hourly |
 | `90m` | `lan`, `reputation` | 15 min / 30 min |
 | `15m` | every other collector: `cloudflare-requests`, `cloudflare-firewall`, `login-events`, and any collector not listed | 5 min / 1 min |
@@ -1577,8 +2699,167 @@ curl -s 'http://localhost:9090/api/v1/rules' | jq '.data.groups[] | select(.name
 2. `credentials` on a Cloudflare collector means the token has expired or was revoked. Create a new token (zone `furchert.ch`, Analytics:Read), update `data_service_cloudflare_analytics_token` in SOPS, run playbook 59 and restart data-service.
 3. A collector added in data-service without its own class falls into the `15m` class. If its cadence is slower, add a class to the rules in `cluster/values/kube-prometheus-stack.yaml`.
 4. A collector that is disabled (`netmon.collectors.<name>.enabled=false`) must not export the gauge. If one stays NaN forever, that is a data-service bug, not an outage.
+5. For `webanalytics-rollup`, `/api/netmon/status` does not list it: check `GET /api/webanalytics/status` (through furchert-ch `/dashboard/analytics` or the data-service logs, `kubectl -n apps logs deploy/data-service`). Contract: `docs/100-web-analytics.md` §7.5, §8.2.
 
-**`NetmonDataServiceDown`** (warning, `for: 10m`) fires when Prometheus cannot scrape data-service, or has no target for it at all. Check `kubectl -n apps get pods -l app=data-service`, `flux get kustomizations data-service -n flux-system` and `kubectl -n monitoring get servicemonitor data-service`. The alert also fires during a planned scale-to-0 or Flux suspend, so silence it in Alertmanager for planned downtime.
+**Web analytics rollup gate (homelab#350, WA-3a).** The `webanalytics-rollup` collector ships disabled and exports no gauge, so the rule change is inert until data-service enables it. Order: merge the homelab change, the owner runs `ansible-playbook infra/playbooks/41_monitoring.yml` (with `--check --diff` first), records the run in homelab#350, and verifies read-only that the live rule carries the new class: `kubectl -n monitoring get prometheusrule kube-prometheus-stack-homelab-netmon -o yaml | grep -o webanalytics-rollup | wc -l` prints `6` (three occurrences in the 26h rule, three in the catch-all exclusion). Also check the selector operators, not only the count: `... | grep -o 'collector=~"[a-z|-]*webanalytics-rollup"' | wc -l` prints `3` and `... | grep -o 'collector!~"[a-z|-]*webanalytics-rollup[a-z|-]*"' | wc -l` prints `3`. Then confirm that Prometheus itself runs the new rules (a delayed or failed reload would keep the old catch-all): in the Prometheus UI or `/api/v1/rules`, both `NetmonCollectorStale` expressions (26h class and 15m catch-all) contain the rollup with `=~` and `!~` respectively, and each active expression equals the checked-in rule in `cluster/values/kube-prometheus-stack.yaml` (compare the whole expression, not only the selector). Only then is the data-service change that sets `netmon.collectors.webanalytics-rollup.enabled=true` merged (it links the #350 comment with the playbook run). Without the live rule, the enabled collector would fall into the 15m catch-all. Rollback after the collector is enabled: disable the collector in data-service first, then revert the rule change and re-run `41_monitoring.yml`; reverting the rule first would put the rollup into the 15m class and page. Wait until the disabled configuration has reached the running data-service Pod (new Pod Ready, `/api/webanalytics/status` shows the collector disabled) `up{job="data-service"} == 1` (a healthy scrape, so a missing gauge is not the result of a failed scrape) and Prometheus no longer has a `netmon_collector_last_success_timestamp_seconds{collector="webanalytics-rollup"}` series, before reverting the rule.
+
+**`NetmonDataServiceDown`** (warning, `for: 10m`) fires when Prometheus cannot scrape data-service, or has no target for it at all. Check `kubectl -n apps get pods -l app=data-service`, `flux get kustomizations data-service -n flux-system`, `kubectl -n monitoring get servicemonitor data-service` and the NetworkPolicy `kubectl -n apps get networkpolicy data-service`: its Prometheus selector must still match the Prometheus pod labels ("data-service NetworkPolicy (#127)"). If the pod is healthy and the target page of Prometheus shows `HTTP status 406`, the `Accept` header is the cause (#418): `scrapeProtocols` on the ServiceMonitor must not contain `PrometheusText1.0.0`; re-run playbook 41. The alert also fires during a planned scale-to-0 or Flux suspend, so silence it in Alertmanager for planned downtime.
+
+### Web analytics (WA-5): alerts, Cloudflare rules and owner checks
+
+Web analytics (Epic #348, spec `docs/100-web-analytics.md`) stores events in schema `webanalytics` of the `data_service` database and is dark until WA-6. This section holds the operator side of WA-5 (homelab#351): the alert rules, the Cloudflare settings and the owner checks. Procedures that need the data-service WA-5 code (purge a day, change caps, disable ingest, reset the rollup mark) follow with data-service#56 and link its own docs.
+
+#### Alerts (`homelab-webanalytics`)
+
+Rules live in `cluster/values/kube-prometheus-stack.yaml` under `additionalPrometheusRulesMap.homelab-webanalytics`; tests in `cluster/values/tests/webanalytics.test.yml`, `cluster/values/tests/webanalytics-timing.test.yml` (30 s cadence, boundary of the 15 minute hold), `cluster/values/tests/webanalytics-gauges.test.yml` (the two gauge rules, absent-series cases) and `cluster/values/tests/webanalytics-silent.test.yml` (the latch and `WebAnalyticsIngestSilent`, 15 minute grid). Spec §7.9 is the contract for the metric names.
+
+| Alert | Fires when | For | Severity | First checks |
+|-------|------------|-----|----------|--------------|
+| `WebAnalyticsIngestSpike` | accepted events in the last hour > 500 **and** > 3 × the 7-day average of the hourly count (recording rule `webanalytics:accepted:increase1h`, current hour excluded) | 15m | warning | compare `webanalytics_edge_dropped_total` and `webanalytics_events_rejected_total`; Cloudflare analytics for a bot burst on `/api/v`; the cap state in `GET /api/webanalytics/status` |
+| `WebAnalyticsRejectRatioHigh` | rejects (all reasons except `erased`) > 100/h **and** > 50 % of rejects plus accepted | 30m | info | version mismatch between furchert-ch and data-service (spec §6.2), reasons in `webanalytics_events_rejected_total` |
+| `WebAnalyticsIngestCapped` | `max(webanalytics_ingest_capped) == 1`: the hourly (2 500) or daily (10 000) ingest cap is reached | 5m | warning | `GET /api/webanalytics/status` (`dailyCap`, `capped`), spike and reject counters, then data-service's runbooks "purge a poisoned day" and "adjust caps" |
+| `WebAnalyticsIngestSilent` | no analytics event accepted for 7 days, or for 24 hours after a week that averaged at least 50 events per day; armed by the first accepted events (latch `webanalytics:accepted:last_seen_timestamp`; the 50 per day baseline is frozen in `webanalytics:accepted:baseline_per_day`); both `data-service` and `furchert-ch` deployments available | 1h | info | the furchert-ch collect route and `ANALYTICS_*` flags, the tracker, the forward queue and token, `GET /api/webanalytics/status`, caps and rejects; a planned stop (kill switch, caps 0) fires it too, silence it for the duration |
+| `WebAnalyticsSecondLineRejects` | any increase of `webanalytics_events_rejected_total` in the last hour for a reason other than `erased` and `visitor_cap` | 0m | warning | the `reason` label; contract mismatch or an attack that passed furchert-ch's validation; data-service logs (class only) |
+| `WebAnalyticsTableLarge` | `max(webanalytics_raw_table_bytes) > 3 GiB` (total relation size of `webanalytics.events`; about 2.0 to 2.2 GB is expected at the caps; the volume is 10 GiB since homelab#359) | 1h | warning | retention job log, caps, volume headroom (owner checks below), data-service's "purge a poisoned day" |
+
+`info` alerts are normally visible only in Prometheus and Alertmanager, because the chart's `InfoInhibitor` suppresses them in Discord unless a warning fires in the same namespace. The gauge rules `WebAnalyticsIngestCapped` and `WebAnalyticsTableLarge` read the gauges of data-service WA-5 (`webanalytics_ingest_capped`, `webanalytics_raw_table_bytes`); `WebAnalyticsTableLarge` has no series until the first successful measurement and does not fire then. `WebAnalyticsIngestSilent` (WA-6, #352) is gated by the latch recording rule and stays inert until the first events: it can be applied before the go-live end-to-end checklist, which then arms it (the checklist's events followed by a quiet week fire it on day 7, or on day 1 after a busy week). A Prometheus outage longer than one day loses the latch (the next accepted event rebuilds it). After `41_monitoring.yml`, `/api/v1/rules` shows the rule `ok` and `inactive`, and after the checklist the series `webanalytics:accepted:last_seen_timestamp` exists.
+
+**Rollout.** Merge, then run `ansible-playbook infra/playbooks/41_monitoring.yml --check --diff` from an up-to-date checkout of `main`. Stop if the diff shows anything except the new PrometheusRule; then run the playbook, and a second run must show no change. Afterwards (all read-only; paste into a `bash` subshell, type `bash` first, because the block uses `exit`):
+
+```bash
+# the PrometheusRule carries the alerts and the recording rule
+kubectl -n monitoring get prometheusrule kube-prometheus-stack-homelab-webanalytics -o yaml \
+  | grep -oE '(alert|record): [A-Za-z:0-9]+'
+# Prometheus itself loaded the group (a failed reload would keep the old rules): port-forward, then
+nc -z localhost 19090 2>/dev/null && { echo "port 19090 is already in use: stop"; exit 1; }
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 19090:9090 >/dev/null &
+PF=$!
+for i in $(seq 1 20); do curl -sf http://localhost:19090/-/ready >/dev/null && break; sleep 1; done
+curl -sf http://localhost:19090/-/ready >/dev/null && kill -0 "$PF" || { echo "port-forward not ready"; kill "$PF"; exit 1; }
+curl -s http://localhost:19090/api/v1/rules | python3 -c 'import sys,json; g=[x for x in json.load(sys.stdin)["data"]["groups"] if x["name"]=="homelab-webanalytics"]; print([r["name"] for r in g[0]["rules"]])'
+# the metrics exist (counters are exported with 0 from startup)
+curl -s 'http://localhost:19090/api/v1/query?query=count(webanalytics_events_accepted_total)'
+curl -s 'http://localhost:19090/api/v1/query?query=count(webanalytics_events_rejected_total)'
+kill "$PF"
+```
+
+The gauge rules are in; the metric names were verified on the live scrape of 2026-11-09.
+
+#### Runbooks (canonical in data-service; this file keeps the cluster-level steps)
+
+The SQL and the step lists live in homelab-data-service `DEPLOYMENT.md`, section "Runbooks (canonical; ...)", and are tested there against the real schema. They are not repeated here:
+
+| Situation | Data-service runbook | Cluster-level steps here |
+|-----------|---------------------|--------------------------|
+| A bot burst or poisoned events got through | (1) purge a poisoned day (raw events and the day's aggregates in one transaction) | dump the schema to the Mac first, then run the SQL through `kubectl -n apps exec -i postgresql-0 -c postgresql -- psql ...` (the data-service runbook gives the exact commands) |
+| Recompute after a fix | (2) reset D − 1, D, D + 1; (3) re-mark rollup days | same exec path; the rollup runs at 01:12 and 07:30 Europe/Zurich |
+| The caps are too low or too high | (4) adjust caps: a `k8s/deployment.yaml` PR in the data-service repo (Flux applies it), then `kubectl -n apps delete pod -l app=data-service` (never `rollout restart`) | none |
+| Stop analytics ingest | (5) data-side stop (a cap of 0; it makes `WebAnalyticsIngestCapped` fire, silence it for the duration); prefer furchert-ch's kill switch `ANALYTICS_COLLECT_ENABLED=false` (manifest PR in the furchert-ch repo, Flux applies it, then `kubectl -n apps delete pod -l app=furchert-ch`); forget and DELETE keep working | the rollup kill switch is the environment variable `NETMON_COLLECTORS_WEBANALYTICS_ROLLUP_ENABLED="false"` (data-service manifest PR; `SPRING_APPLICATION_JSON` outranks it, do not set both) |
+
+Capacity: the PostgreSQL volume is 10 GiB since homelab#359 (runbook "Growing the PostgreSQL volume").
+
+#### Cloudflare rules for web analytics (owner, dashboard)
+
+Cloudflare is a processor here (edge and transport) and no analytics product is enabled for the zone.
+
+1. **Web Analytics / RUM and Zaraz off.** Dashboard `furchert.ch` → Web Analytics (no site enabled, no automatic beacon) and Zaraz (no tool configured). Record the result in homelab#351.
+2. **`/api/v` outside the auth rate-limit rule.** The Free-plan rule `auth-service: token and login` (see "Cloudflare rules (owner, dashboard; recreate from these settings)" below) matches only `(http.request.uri.path eq "/oauth2/token" or http.request.uri.path eq "/login")`. Check that the expression contains no prefix match such as `starts_with(... "/api")`, so the collect route `/api/v` and `/api/v/forget` are not counted by it. furchert-ch limits `/api/v` itself (spec §5.8).
+3. **Optional WAF custom rule** (only the first time the owner wants edge filtering of the collect route; one custom-rule slot, keep the slot reserved for the mcp-hub incident rule free if the plan only has one left, see "L1 — Cloudflare block"): name `web analytics: collect route`, expression
+   `(http.host eq "furchert.ch" and http.request.uri.path in {"/api/v" "/api/v/forget"} and (http.request.method ne "POST" or cf.client.bot))`, action **Block**. If `cf.client.bot` is not available on the zone's plan, use `(http.host eq "furchert.ch" and http.request.uri.path in {"/api/v" "/api/v/forget"} and http.request.method ne "POST")`. Undo: disable or delete the rule; the collect route works without it.
+
+#### Backups, NetworkPolicy and restore test
+
+- **Backups (Q2, spec §13):** the nightly dumps, Longhorn snapshots and the Mac app-data dumps are unchanged. They contain the pseudonymous visitor ids of `webanalytics.events`. Erasure and retention act on live data only; copies age out on their own rotation (the Mac dumps when the owner deletes them).
+- **NetworkPolicy:** unchanged. The collect path is furchert-ch → data-service `POST /api/webanalytics/events` on the existing policy (`apps/data-service`, TCP 8082 from the furchert-ch pods).
+- **Restore test of `data_service` (owner step, schema `webanalytics` only; not run unattended).** Paste each stage into a `bash` subshell (type `bash` first): the stages use shell functions and `exit`, which would otherwise close the interactive shell. The Longhorn volume of the shared PostgreSQL is already close to full at block level (data-service#57), so the test restores one schema, streams the dump over stdin (no copy in `/tmp`) and drops the scratch database at the end.
+
+Run the three stages in the **same `bash` session** (the functions and variables carry over).
+
+*Stage 1: prechecks and the live counts.*
+
+```bash
+pg() { kubectl -n apps exec postgresql-0 -c postgresql -- "$@"; }          # no stdin
+pgi() { kubectl -n apps exec -i postgresql-0 -c postgresql -- "$@"; }       # with stdin, only for the two pg_restore calls
+psqlq() { pg psql -U postgres -t -A "$@"; }
+WORK=$(mktemp -d)
+COUNTS="SELECT table_name || '=' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_schema='webanalytics' AND table_type='BASE TABLE' ORDER BY table_name;"
+
+# 0) Free space first. (a) The data directory must be below 70 % and have room for three times the schema
+#    size plus 1 GiB (restore, restore-time writes and live-write headroom)
+DATADIR=$(pg psql -U postgres -t -A -c "SHOW data_directory;")
+pg df -h "$DATADIR"
+SIZE=$(psqlq -d data_service -c "SELECT coalesce(sum(pg_total_relation_size(format('%I.%I', schemaname, tablename)::regclass)), 0) FROM pg_tables WHERE schemaname='webanalytics';")
+AVAIL=$(pg df -Pk "$DATADIR" | awk 'NR==2{print $4*1024}')
+[ -n "$SIZE" ] && [ -n "$AVAIL" ] || { echo "schema size or free space unknown: stop"; exit 1; }
+echo "schema size $SIZE bytes, data directory available $AVAIL bytes"
+[ "$AVAIL" -gt $((3*SIZE + 1073741824)) ] || { echo "not enough free space on the data directory: stop"; exit 1; }
+# (b) ... and every Longhorn replica node must have room too: the filesystem figure does not show the
+#     block-level usage of the replicas
+kubectl -n longhorn-system get nodes.longhorn.io -o json | python3 -c 'import sys,json
+for n in json.load(sys.stdin)["items"]:
+    for d in n["status"].get("diskStatus", {}).values():
+        print(n["metadata"]["name"], "available %.1f GiB of %.1f GiB" % (d["storageAvailable"]/2**30, d["storageMaximum"]/2**30))'
+# Proceed only if each node has more available than three times the schema size plus 1 GiB. Otherwise stop.
+
+# 1) Live counts, taken right before the backup run (outside 01:12 and 07:30)
+psqlq -d data_service -c "$COUNTS" > "$WORK/counts-live.txt"
+```
+
+*Between the stages:* run `scripts/backup-app-data.sh` (see "App-data backups to the operator's Mac (#64)"). When it finishes, set `RUN` to the directory printed by "Backup complete" (`RUN=~/informatik/homelab/backups/<YYYY-MM-DD_HHMMSS>`); never reuse an older run, matching counts would hide the mistake.
+
+*Stage 2: restore and compare.*
+
+```bash
+# 2) The dump contains the schema (the container's pg_restore: no local PostgreSQL client needed)
+pgi pg_restore -l < "$RUN/pg-data_service.dump" | grep -E 'SCHEMA - webanalytics'
+
+# 3) Create the scratch database; STOP if it fails (see "After an interrupted test" below)
+pg createdb -U postgres restore_test || { echo "restore_test exists or createdb failed: stop"; exit 1; }
+# The schema is created in every case: pg_restore -n skips the SCHEMA entry
+psqlq -d restore_test -c "CREATE SCHEMA IF NOT EXISTS webanalytics;"
+# Restore only that schema, streamed over stdin; the errors are kept before any cleanup
+RESTORE_OK=1; SAVED=1
+pgi pg_restore -U postgres -d restore_test --no-owner -n webanalytics < "$RUN/pg-data_service.dump" 2> "$WORK/restore.err" || RESTORE_OK=0
+[ -s "$WORK/restore.err" ] && RESTORE_OK=0
+if [ "$RESTORE_OK" = 0 ]; then
+  cp "$WORK/restore.err" "$RUN/restore-test.err" && cmp -s "$WORK/restore.err" "$RUN/restore-test.err" || SAVED=0
+  [ "$SAVED" = 1 ] \
+    && echo "pg_restore failed or reported errors: details in $RUN/restore-test.err; the test FAILS, skip step 4 and run stage 3" \
+    || echo "could not save the errors completely, they stay in $WORK/restore.err (keep that directory); the test FAILS, run stage 3"
+fi
+
+# 4) Only when RESTORE_OK=1: counts must match for every table, and at least one non-empty table must be among them
+if [ "$RESTORE_OK" = 1 ]; then
+  psqlq -d restore_test -c "$COUNTS" > "$WORK/counts-restored.txt"
+  diff "$WORK/counts-live.txt" "$WORK/counts-restored.txt" && echo "counts match"
+  grep -vE '=0$' "$WORK/counts-live.txt" | head -3
+fi
+```
+
+*Stage 3: cleanup, mandatory.*
+
+```bash
+# 5) Drop the scratch database; if this fails, verify and finish the cleanup by hand before anything else
+pg dropdb -U postgres restore_test || { echo "dropdb failed: check with psqlq -d postgres -c '\l', drop restore_test, then continue"; exit 1; }
+# keep $WORK when the error file could not be saved completely
+{ [ "$RESTORE_OK" = 1 ] || [ "$SAVED" = 1 ]; } && rm -rf "$WORK"
+```
+
+The test passes only if `pg_restore` ended without errors (an index or constraint can fail after the rows loaded, with equal counts) and the counts match. If events were written between the count snapshot and the dump, the `events` count can differ by the rows of that window; rerun outside traffic or compare the aggregate tables only and record the reason.
+
+**After an interrupted test.** A leftover `restore_test` blocks the next `createdb`. Check that no restore is still running (`SELECT pid, state FROM pg_stat_activity WHERE datname='restore_test';` through `psqlq -d postgres`; wait or terminate it), then drop the scratch database inside the PostgreSQL container with `kubectl -n apps exec postgresql-0 -c postgresql -- dropdb -U postgres restore_test` (never a bare `dropdb`, which would run on the Mac) and start again from stage 1.
+
+**Before go-live the result can be inconclusive.** A fresh installation with the rollup disabled can have no analytics rows at all (every count `0`); a correct restore then cannot meet the "one non-empty table" criterion. Record "inconclusive" in homelab#351 and repeat the test after the first permitted rollup or the first real events.
+
+#### Owner checks (record each result in homelab#351)
+
+| Check | Where | Pass when |
+|-------|-------|-----------|
+| Cloudflare Web Analytics/RUM and Zaraz off | dashboard `furchert.ch` | no site enabled, no Zaraz tool |
+| `cf.client.bot` available | WAF custom rule editor (field list) | field accepted, else the fallback rule above |
+| `/api/v` outside the auth rate-limit rule | Security → WAF → Rate limiting rules | expression matches only `/oauth2/token` and `/login` |
+| n8n schedules versus the rollup runs | n8n UI → workflows → schedule triggers | no job fires in the minutes around 01:12 and 07:30 Europe/Zurich, or an overlap is recorded as harmless (the run takes seconds) |
+| PVC usage versus the expansion threshold | `kubectl -n apps exec postgresql-0 -c postgresql -- df -h "$(kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -t -A -c 'SHOW data_directory;')"` and the Longhorn UI (block level) for `data-postgresql-0` | usage is recorded against the 10 GiB volume of homelab#359; `WebAnalyticsTableLarge` alerts at 3 GiB of table size, analytics at its cap adds about 2.0 to 2.2 GB of total relation size (spec §7.3, §7.9), on 2026-11-08 (data-service#57) the filesystem was 2.3 G of 4.9 G (48 %) and the Longhorn block level 4.58 GiB of 5 GiB (about 92 %); confirm the unit in the Longhorn UI |
 
 ### NM-4: login-event secrets (auth-service → data-service)
 
@@ -1699,6 +2980,7 @@ Role `netmon_node` (`10_base.yml`, tag `netmon_node`, all nodes) installs the ap
 | `homelab_netmon_last_success_timestamp_seconds{node}` | last successful run → alert `NetmonNodeScriptStale` (> 10 min, warning) |
 | `homelab_netmon_truncated_series{node,metric}` | series folded into `src_ip="other"` by the cap `netmon_node_max_series` (200) → alert `NetmonSeriesTruncated` (info) |
 | `homelab_k3s_state_db_bytes{node}` | raspi5 only (`netmon_node_k3s_state_db` in `group_vars/k3s_server.yml`): kine `state.db` + WAL bytes → alerts `K3sDatastoreLarge` (> 500 MB for 30 min, warning) and `K3sDatastoreSizeMissing` (absent 1 h, warning); see "k3s datastore (kine/SQLite) maintenance" (#150) |
+| `homelab_k3s_kine_compaction_lag_revisions{node}` | raspi5 only (same flag): `MAX(id) - compact_rev_key` from a read-only SQLite read → alerts `K3sKineCompactionLagging` (> 50k for 2 h, warning) and `K3sKineCompactionLagMissing` (absent 1 h while the size gauge is present, warning); see "k3s datastore (kine/SQLite) maintenance" → "Compaction lag (#129)" |
 
 **Dependency: homelab PR #109.** node-exporter's `--collector.textfile.directory` + hostPath (kube-prometheus-stack values) come from #109; merge #109 first. The textfile directory itself is created by this role and by #109's storage role with identical attributes, so the file is written even before #109 — it is just not scraped yet. Conntrack data is IPv4 only. The alert rules sit in `additionalPrometheusRulesMap.homelab-netmon-node` and need `41_monitoring.yml`.
 
@@ -1737,6 +3019,7 @@ Series per node must stay under the cap (`count by (node) ({__name__=~"homelab_(
 
 - **`NetmonNodeScriptStale`**: `journalctl -u homelab-netmon -n 20` on the node. `CalledProcessError` = conntrack, ip or journalctl failed; `FileNotFoundError` = textfile directory missing (re-run `10_base.yml --tags netmon_node`).
 - **`K3sDatastoreSizeMissing`** (raspi5): a missing or unreadable `state.db` does **not** make the script stale — it skips only `homelab_k3s_state_db_bytes` and logs `k3s state db skipped: <error>` to `journalctl -u homelab-netmon`. See "k3s datastore (kine/SQLite) maintenance" → "Early warning".
+- **`K3sKineCompactionLagMissing`** (raspi5): the SQLite read failed but the script still ran; `journalctl -u homelab-netmon -n 20` shows `k3s kine lag skipped: <error>` (k3s stopped cleanly, a locked or damaged database, or a script older than the gauge: re-run `10_base.yml --tags netmon_node`).
 - **Metric has `exported_node` instead of `node`**: would mean the node-exporter ServiceMonitor stopped honouring labels (`honorLabels: true` in chart 69.3.1); data-service's queries rely on `node`.
 - **Unit tests** (stdlib only, run before changing the script): `python3 -m unittest discover -s infra/roles/netmon_node/tests -v`.
 - **`nf_conntrack_acct`** stays at the kernel default; `netmon_node_conntrack_acct: true` is reserved for the NM-2 fallback (docs/060 §5.5/§6.6).
@@ -1962,7 +3245,7 @@ unset HUB_ALLOW AUTH_ALLOW
 git switch main && git pull --ff-only
 grep -n 'mcp.furchert.ch' infra/playbooks/40_platform.yml
 ansible-playbook infra/playbooks/40_platform.yml
-kubectl -n platform logs -l app=cloudflared --tail=20 --request-timeout=10s
+kubectl -n platform logs -l pod=cloudflared --prefix --tail=20 --request-timeout=10s
 ```
 
 DNS record (Cloudflare dashboard → `furchert.ch` → DNS → Records → Add record): Type `CNAME`, Name `mcp`, Target: the same `….cfargotunnel.com` value as the existing `auth` record, Proxy status **Proxied**, TTL Auto. Do not add the hostname under Zero Trust → Tunnels → Public hostnames: playbook 40 replaces the whole tunnel configuration.
@@ -2038,7 +3321,7 @@ Backups: the token-store database `mcp_hub` (#171) is excluded from `scripts/bac
 
 #### Cloudflare rules (owner, dashboard; recreate from these settings)
 
-**Edge rate-limit rule on the login service** (docs/080 §4.7, D32) — create before the first production login; remove or relax once homelab-auth-service#104 lands. Dashboard: `furchert.ch` → Security → WAF → Rate limiting rules → Create rule. Action **Block**, never a challenge (Claude cannot solve one); never block the whole Anthropic range.
+**Edge rate-limit rule on the login service** (docs/080 §4.7, D32) — create before the first production login and keep it permanently. homelab-auth-service#104 shipped on 2026-11-03 (in-app throttle, auth-service#132 and #134), but it does not bound the bcrypt work one source address can trigger; this rule is that bound, so never remove it or raise its thresholds (switching to the other column of the table below after a plan change is fine). On the Free plan it is path-only and counts `/login` and `/oauth2/token` on every hostname of the zone. Dashboard: `furchert.ch` → Security → WAF → Rate limiting rules → Create rule. Action **Block**, never a challenge (Claude cannot solve one); never block the whole Anthropic range.
 
 | Setting | Business plan or higher (preferred) | Free plan (fields limited to Path, period and block fixed at 10 s) |
 |---------|--------------------------------|---------------------------------------------------------------------|
@@ -2130,7 +3413,7 @@ kubectl -n apps exec postgresql-0 -c postgresql --request-timeout=10s -- psql -U
 # expect: t|t|f
 ```
 
-**(e2) Registry check BEFORE the restart** (spec 080 §9.6, D66). The hub Deployment uses `Recreate`: a fatal registry error in the new pod would stop `icloud` too. The expected hash is computed from the Secret's own `accounts.json`; only the hash is printed:
+**(e2) Registry check BEFORE the restart** (spec 080 §9.6, D66). The hub Deployment uses `RollingUpdate` with `maxSurge: 0` / `maxUnavailable: 1`, so the old pod is stopped before the new one is ready: a fatal registry error in the new pod would stop `icloud` too. The expected hash is computed from the Secret's own `accounts.json`; only the hash is printed:
 
 ```bash
 S=$(kubectl -n apps get secret mcp-hub-secrets -o jsonpath='{.data.accounts\.json}' --request-timeout=10s | base64 -d | shasum -a 256 | cut -c1-12); echo "expected registry sha: $S"
@@ -2371,7 +3654,7 @@ kubectl -n apps get secret mcp-hub-secrets -o json --request-timeout=10s | jq -r
 # expect additionally: gmail-app-password, gmail-username (the existing keys stay)
 ```
 
-**(e2) Registry check BEFORE the restart** (D66; the Deployment uses `Recreate`, a fatal registry error in the new pod would stop `icloud` and `outlook` too). Run it **directly after (d)**; the expected hash comes from the Secret's own `accounts.json`, only the hash is printed:
+**(e2) Registry check BEFORE the restart** (D66; the Deployment uses `RollingUpdate` with `maxSurge: 0` / `maxUnavailable: 1`, so the old pod is stopped before the new one is ready, and a fatal registry error in the new pod would stop `icloud` and `outlook` too). Run it **directly after (d)**; the expected hash comes from the Secret's own `accounts.json`, only the hash is printed:
 
 ```bash
 S=$(kubectl -n apps get secret mcp-hub-secrets -o jsonpath='{.data.accounts\.json}' --request-timeout=10s | base64 -d | shasum -a 256 | cut -c1-12); echo "expected registry sha: $S"
@@ -2681,6 +3964,236 @@ kubectl -n apps delete pod -l app=club-mcp
 
 Decommission: `scale --replicas=0`, delete the club-mcp route from `cf_ingress_body` and re-run 40, remove the CNAME, delete the `claude-club-mcp` client authorizations, then remove the manifests. **Remove the `claude-club-mcp` client before any auth-service rollback** to a release that does not know it, exactly as for the hub.
 
+### Growing the PostgreSQL volume (data-postgresql-0, homelab#359)
+
+Owner decision 2026-11-09 (homelab-data-service#57): the shared PostgreSQL volume `data-postgresql-0` (namespace `apps`) grows from 5 GiB to 10 GiB before the web analytics go-live (Epic #348). All steps here change the live cluster and are the owner's (or the main session's with an explicit go).
+
+**Facts.** PostgreSQL is a raw StatefulSet `postgresql` applied by `infra/playbooks/50_apps_infra.yml` (not a Helm release). Its `volumeClaimTemplates` are immutable, and a StatefulSet never resizes existing PVCs, so the size is changed in two parts: the PVC is patched (Longhorn expands the attached volume online, no pod restart expected), then the StatefulSet object is re-created from its live state with the new template size and the pod is adopted. The pod template is not touched, so the pod is not restarted. Longhorn cannot shrink a volume: the expansion is one-way. Replication is 2.
+
+**Window.** Between 09:00 and 00:30 Europe/Zurich: after the mba morning reboots (06:10 and 07:40) and the replica rebuilds that follow, and clear of the 02:00 snapshot and 03:00 backup. A full run of playbook 50 from `main` fails at the StatefulSet task (Forbidden, immutable field) between the merge of the size change and step S below: do not run it in that gap.
+
+**Shell.** Paste each block into a `bash` subshell (type `bash` first): the blocks use shell functions. macOS bash 3.2 has no bracketed paste, so a failing line does not stop the lines pasted after it: **no block uses `exit` in the local shell**, and step S puts all of its guards and the delete into one compound command. Brackets appear only as the `[ ... ]` test command or inside quotes, and there are no unquoted globs, so the blocks are safe in zsh too. Off the LAN, use the `tunnel` kubectl context or the one-shot SSH forward from "Off-LAN kubectl / Ansible Access" for `kc`, and the off-LAN SSH config (`-F ~/.ssh/homelab-offlan.conf`) for the node commands.
+
+#### P. Prechecks (read-only)
+
+```bash
+kc() { kubectl --request-timeout=20s "$@"; }
+WORK=$(mktemp -d)
+echo "scratch directory: $WORK"
+
+# P1: the StorageClass allows expansion (must print true)
+kc get sc longhorn -o jsonpath='{.allowVolumeExpansion}{"\n"}'
+
+# P2: the Longhorn volume is attached and healthy, size 5368709120
+VOL=$(kc -n apps get pvc data-postgresql-0 -o jsonpath='{.spec.volumeName}')
+echo "volume: $VOL"
+kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.status.state} {.status.robustness} {.spec.size}{"\n"}'
+
+# P3: replica nodes and their headroom (the expansion adds 5 GiB per replica)
+kc -n longhorn-system get replicas.longhorn.io -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeID,VOLUME:.spec.volumeName | grep "$VOL"
+kc -n longhorn-system get nodes.longhorn.io -o json | python3 -c 'import sys,json
+for n in json.load(sys.stdin)["items"]:
+    for name, d in n["status"].get("diskStatus", {}).items():
+        gib = 2**30
+        print(n["metadata"]["name"], name, "max %.1f avail %.1f scheduled %.1f reserved %.1f GiB" % (d["storageMaximum"]/gib, d["storageAvailable"]/gib, d["storageScheduled"]/gib, d.get("storageReserved", 0)/gib))'
+```
+
+Stop rule P3: both replica nodes must keep `scheduled + 5` within the schedulable maximum (maximum minus reserved, times the over-provisioning percentage, default 100) and `available − 5` above the minimal-available percentage (default 25) of the maximum. Reading on 2026-11-09 11:20: mba1 max 456.5 / avail 347.5 / scheduled 47.0 / reserved 137.0 GiB, mba2 max 109.6 / avail 44.7 / scheduled 5.0 / reserved 32.9 GiB; both pass (mba2: 39.7 > 27.4 and 10 ≤ 76.7). Re-read the numbers right before the expansion, and stop if a replica sits on an SD-card node close to its DiskPressure threshold.
+
+```bash
+# P4: usage for the record (filesystem, database sizes)
+kc -n apps exec postgresql-0 -c postgresql -- df -h /var/lib/postgresql/data
+kc -n apps exec postgresql-0 -c postgresql -- psql -U postgres -t -A -c "SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database ORDER BY pg_database_size(datname) DESC;"
+
+# P5: the StatefulSet and the pod belong together; record the pod uid
+kc -n apps get sts postgresql -o jsonpath='{.status.currentRevision} {.status.updateRevision} collision={.status.collisionCount}{"\n"}'
+kc -n apps get pod postgresql-0 -L controller-revision-hash
+kc -n apps get pod postgresql-0 -o jsonpath='uid={.metadata.uid} restarts={.status.containerStatuses[?(@.name=="postgresql")].restartCount}{"\n"}'
+kc -n apps get sts postgresql -o jsonpath='template annotations: {.spec.template.metadata.annotations}{"\n"}'
+```
+
+P5 reading: `collisionCount` empty or 0, the template annotations empty, and the pod's `controller-revision-hash` equal to the StatefulSet's `updateRevision`. `currentRevision` differing from `updateRevision` is harmless as long as the pod carries the `updateRevision`. Eyeball `kc -n apps get sts postgresql -o yaml` against the StatefulSet task in `50_apps_infra.yml` (image digests, resources). Write down the pod uid.
+
+```bash
+# P6: drift check BEFORE the size change is merged (from a checkout of the PR branch or main with the tag).
+# Expect: the StatefulSet task is ok, changed=0
+ansible-playbook infra/playbooks/50_apps_infra.yml --tags postgresql-statefulset -e postgresql_storage_size=5Gi --check --diff
+```
+
+After the size change is merged, the same command without `-e` is expected to fail with Forbidden (immutable field): that is the reason for step S.
+
+**P7: engine start versus the newest `iscsid` on its node (read-only, homelab#362).** Each Longhorn engine caches the host process id of `iscsid` when its frontend starts (go-iscsi-helper, `NewNamespaceExecutor("iscsid", "/host/proc")`). If `iscsid` restarts afterwards on that node (for example through unattended upgrades and needrestart), the engine is **stale**: it fails every frontend refresh with `nsenter: cannot open /host/proc/<pid>/ns/mnt`, and an expansion hangs at the very end (see "If the expansion gets stuck"). A k3s restart alone does not change the `iscsid` pid, and the age of the instance-manager pod is not a usable signal. Upstream: longhorn/longhorn#10544, fixed in Longhorn 1.13.0 and backported to 1.11.3 and 1.12.1 (nothing for 1.7.x). Check right before the expansion:
+
+```bash
+ENG_NODE=$(kc -n longhorn-system get engines.longhorn.io -l longhornvolume="$VOL" -o jsonpath='{.items[0].spec.nodeID}')
+NODE_IP=$(kc get node "$ENG_NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+echo "engine node: $ENG_NODE ($NODE_IP)"
+nodesh() { ssh "ansible@$NODE_IP" "bash -s -- $1"; }
+# off the LAN instead: nodesh() { ssh -F ~/.ssh/homelab-offlan.conf "ansible@$NODE_IP" "bash -s -- $1"; }
+nodesh "$VOL" <<'REMOTE'
+vol=$1
+now=$(date +%s); newest=0
+for p in $(pgrep -x iscsid); do
+  s=$(( now - $(ps -o etimes= -p "$p") ))
+  [ "$s" -gt "$newest" ] && newest=$s
+done
+if [ "$newest" -gt 0 ]; then
+  echo "newest iscsid started $(date -d @"$newest" -Is)"
+else
+  echo "iscsid is not running: every engine on this node counts as STALE"
+fi
+ps -eo pid=,etimes=,args= | while read -r pid et args; do
+  case " $args " in *" controller $vol "*) ;; *) continue ;; esac
+  st=$(( now - et ))
+  if [ "$newest" -eq 0 ] || [ "$st" -lt "$newest" ]; then v=STALE; else v=ok; fi
+  echo "$vol engine pid $pid started $(date -d @"$st" -Is) $v"
+done
+REMOTE
+```
+
+P7 reading: `ok` = the engine started after the newest `iscsid`: continue. `STALE` = the engine started before it, or `iscsid` is not running at all (the block then prints every engine as `STALE` and says so): refresh the engine first (sub-step P7m). No engine line at all = the engine process was not found on that node: stop and look (`ps -eo pid,lstart,args | grep '[c]ontroller pvc-'` on the node, check the exact arguments).
+
+**P7m: refresh a stale engine (MUTATION, only if P7 printed STALE; P itself is read-only).** Scale the workload to 0 so that the volume really detaches, then back to 1; the next attach starts a fresh engine. The outage is the same as the offline fallback: about 1 to 3 minutes without a database for every app. A plain `kubectl delete pod` is not enough: the volume may stay attached on the same node with the same engine.
+
+```bash
+kc -n apps scale sts postgresql --replicas=0
+kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.status.state}{"\n"}'
+# repeat the line above until it prints detached, then
+kc -n apps scale sts postgresql --replicas=1
+```
+
+Afterwards run P7 again (it must print `ok`) and P2.
+
+#### B. Backup first
+
+1. `scripts/backup-app-data.sh` (see "App-data backups to the operator's Mac (#64)"), started after 03:45 and finished with "Backup complete". restic does not hold PostgreSQL data; the Mac dump is the off-cluster copy (the `mcp_hub` database is excluded from it by design).
+2. **Mandatory manual Longhorn snapshot** (it is the only pre-change copy of `mcp_hub`). In the Longhorn UI (`kubectl -n longhorn-system port-forward svc/longhorn-frontend 8080:80`, then `http://localhost:8080`): Volume `pvc-…` of `data-postgresql-0` → Take Snapshot, name `pre-expand-359`. Check:
+
+```bash
+kc -n longhorn-system get snapshots.longhorn.io -o json | python3 -c 'import sys,json
+ok = False
+for s in json.load(sys.stdin)["items"]:
+    if s["spec"].get("volume") == "'"$VOL"'":
+        print(s["metadata"]["name"], s.get("status", {}).get("readyToUse"))
+        if s["metadata"]["name"] == "pre-expand-359" and s.get("status", {}).get("readyToUse") is True:
+            ok = True
+print("pre-expand-359 ready" if ok else "STOP: pre-expand-359 is missing or not ready")
+sys.exit(0 if ok else 1)'
+```
+
+Stop before the PVC patch unless this prints `pre-expand-359 ready` (an older ready snapshot does not count; it is the only pre-change copy of `mcp_hub`).
+
+The snapshot is deleted a few days after step V (UI → Snapshots → Delete) so that it does not hold blocks for good.
+
+#### E. Expand (online)
+
+```bash
+# P2 again right before the patch: robustness must be healthy
+kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.status.state} {.status.robustness}{"\n"}'
+
+# 9: patch the PVC
+kc -n apps patch pvc data-postgresql-0 --type merge -p '{"spec":{"resources":{"requests":{"storage":"10Gi"}}}}'
+
+# 10: watch until the capacity shows 10Gi (a FileSystemResizePending condition may appear briefly)
+kc -n apps get pvc data-postgresql-0 -w
+
+# 11: verify the filesystem, the database and the pod
+kc -n apps get pvc data-postgresql-0 -o jsonpath='{.status.capacity.storage}{"\n"}'
+kc -n longhorn-system get volumes.longhorn.io "$VOL" -o jsonpath='{.spec.size} {.status.robustness}{"\n"}'
+kc -n apps exec postgresql-0 -c postgresql -- df -h /var/lib/postgresql/data
+kc -n apps exec postgresql-0 -c postgresql -- psql -U postgres -t -A -c "SELECT pg_size_pretty(pg_database_size('data_service'));"
+kc -n apps get pod postgresql-0 -o jsonpath='uid={.metadata.uid} restarts={.status.containerStatuses[?(@.name=="postgresql")].restartCount}{"\n"}'
+```
+
+Stop rule E: **do not start step S unless step 10 shows `10Gi` capacity** and the filesystem shows about 9.8G; the pod uid and restart count are unchanged. After the offline fallback (scale to 0 replaces the pod) or a recovery, take the replacement pod's uid and restart count after verifying it as the new baseline; step S compares against the uid recorded at step 12.
+
+**If the expansion gets stuck** (the PVC stays at `5Gi` capacity with a resize condition, or Longhorn reports an expansion error): `kc -n apps describe pvc data-postgresql-0` and the Longhorn UI event log name the cause. A PVC request cannot go back to `5Gi` (Kubernetes only allows lowering a request to a value above the current capacity, `RecoverVolumeExpansionFailure`), so there is no revert; nothing else has changed and the data is unaffected.
+
+- **Disk space or a rebuilding replica:** fix that and wait, Longhorn retries.
+- **Stale engine (homelab#362).** Symptom: the PVC stays `Resizing`, the Longhorn event or the engine log shows `Failed to expand the frontend … nsenter: cannot open /host/proc/<pid>/ns/mnt: No such file or directory`, the replicas and the backend already show the new size, and the Longhorn attachment ticket `volume-expansion-controller` may keep the volume attached. A pod that is scaled down or restarted then cannot attach again (`volume attachment is being deleted`). Cause: the engine started before the newest `iscsid` on its node (precheck P7; the trigger is an `iscsid` restart, for example by unattended upgrades; upstream longhorn/longhorn#10544). Recovery is to delete the **instance-manager pod on that node**, which is costly:
+  1. List what runs on that node first: `kc -n longhorn-system get engines.longhorn.io,replicas.longhorn.io -o custom-columns=KIND:.kind,NAME:.metadata.name,NODE:.spec.nodeID,VOLUME:.spec.volumeName | grep "$ENG_NODE"` (the instance-manager pod deletion kills **all engines and all replica processes** on the node).
+  2. Every affected volume needs a healthy replica on another node, and no other node may be down or rebuilding. Expect replica rebuilds afterwards.
+  3. `kc -n longhorn-system get pods -o wide | grep instance-manager` finds the pod on the engine node; delete it with `kc -n longhorn-system delete pod <that pod>`. Workload pods restart through Longhorn's "delete workload pod when volume detaches unexpectedly" (only controller-managed pods); the stuck expansion then completes and the volume attaches.
+  4. Restart DB clients that crash-loop: `kc -n apps delete pod -l app=<name>` (auth-service, data-service, device-service, others that lost their connection). Worst case observed on 2026-11-09: about 6 minutes without the database.
+- **Longhorn refuses an online expansion altogether:** fallback in a quiet hour: `kc -n apps scale sts postgresql --replicas=0`, wait for the volume to detach, expand, `scale ... --replicas=1` (about 1 to 3 minutes without a database for every app).
+
+If the pod or the replicas were scaled or restarted during E (recovery), the StatefulSet template is unchanged and the live-object re-create of step S stays valid, but the pod has a new uid: take the current uid right before step 12, not the one from P5.
+
+#### Merge, then S: align the StatefulSet with git
+
+Merge the PR (size `10Gi` in the playbook) only after P, B and E. Then do S right away, because a full run of playbook 50 fails at the StatefulSet task until S is done.
+
+```bash
+kc() { kubectl --request-timeout=20s "$@"; }
+WORK=$(mktemp -d)
+set -o pipefail
+echo "scratch directory: $WORK"
+
+# 12: save the live object (no secret values in a StatefulSet) and record the CURRENT pod facts (a recovery during E changes the uid)
+kc -n apps get sts postgresql -o yaml > "$WORK/sts-before.yaml"
+kc -n apps get pod postgresql-0 -L controller-revision-hash
+POD_UID=$(kc -n apps get pod postgresql-0 -o jsonpath='{.metadata.uid}')
+POD_RESTARTS=$(kc -n apps get pod postgresql-0 -o jsonpath='{.status.containerStatuses[?(@.name=="postgresql")].restartCount}')
+POD_HASH=$(kc -n apps get pod postgresql-0 -o jsonpath='{.metadata.labels.controller-revision-hash}')
+STS_REV=$(kc -n apps get sts postgresql -o jsonpath='{.status.updateRevision}')
+echo "pod uid=$POD_UID restarts=$POD_RESTARTS revision-hash=$POD_HASH, statefulset updateRevision=$STS_REV"
+
+# 13: ONE compound command: the manifest is built and every guard is checked first, and the StatefulSet is deleted only if all of them passed (the delete runs without the 20 s request timeout of kc). It re-creates the StatefulSet from the LIVE object with the new size: the pod template stays byte-identical, so the pod is adopted and not restarted. Keep the window between delete and create short.
+if [ -n "$POD_UID" ] && [ -n "$POD_HASH" ] && [ "$POD_HASH" = "$STS_REV" ] \
+   && kc -n apps get sts postgresql -o json | python3 -c 'import sys,json
+o = json.load(sys.stdin)
+if o["spec"].get("replicas") != 1:
+    sys.exit("replicas is not 1")
+o["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] = "10Gi"
+for k in ("uid", "resourceVersion", "creationTimestamp", "generation", "managedFields"):
+    o["metadata"].pop(k, None)
+o["metadata"].get("annotations", {}).pop("kubectl.kubernetes.io/last-applied-configuration", None)
+o.pop("status", None)
+json.dump(o, sys.stdout)' > "$WORK/sts-new.json" \
+   && [ -s "$WORK/sts-new.json" ]; then
+  kubectl -n apps delete sts postgresql --cascade=orphan && kc -n apps create -f "$WORK/sts-new.json" && RECREATED=1
+else
+  echo "STOP: a guard failed (no pod uid or revision hash, pod revision differs from updateRevision, replicas is not 1, or the manifest was not built); nothing was deleted"
+fi
+
+# 14: verify adoption automatically: same pod uid and restart count as recorded at step 12 (not as in P5), template 10Gi, StatefulSet ready
+kc -n apps get sts postgresql -o jsonpath='{.status.readyReplicas}/{.spec.replicas} {.spec.volumeClaimTemplates[0].spec.resources.requests.storage}{"\n"}'
+NOW_UID=$(kc -n apps get pod postgresql-0 -o jsonpath='{.metadata.uid}')
+NOW_RESTARTS=$(kc -n apps get pod postgresql-0 -o jsonpath='{.status.containerStatuses[?(@.name=="postgresql")].restartCount}')
+if [ -z "$RECREATED" ]; then
+  echo "NOT RECREATED (STOP above): nothing was changed or the re-create failed, check the StatefulSet before anything else"
+elif [ "$NOW_UID" = "$POD_UID" ] && [ "$NOW_RESTARTS" = "$POD_RESTARTS" ]; then
+  echo "ADOPTED: same pod, no restart (uid $NOW_UID, restarts $NOW_RESTARTS)"
+else
+  echo "CHANGED: uid or restart count differs (was $POD_UID/$POD_RESTARTS, now $NOW_UID/$NOW_RESTARTS): the pod was rolled or the delete did not run, check the StatefulSet and that all apps reconnect"
+fi
+kc -n apps get pod postgresql-0 -o jsonpath='owner={.metadata.ownerReferences[0].kind}{"\n"}'
+kc -n apps get sts postgresql -o jsonpath='{.status.currentRevision} {.status.updateRevision}{"\n"}'
+```
+
+Step 15 (from an up-to-date checkout of `main` after the merge, not from the PR branch):
+
+```bash
+ansible-playbook infra/playbooks/50_apps_infra.yml --tags postgresql-statefulset --check --diff
+# off the LAN (context tunnel, see "Off-LAN kubectl / Ansible Access"):
+ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o IdentitiesOnly=yes -o ControlMaster=auto -o ControlPersist=60s" \
+  ansible-playbook infra/playbooks/50_apps_infra.yml --tags postgresql-statefulset --check --diff -e kubeconfig="$HOME/.kube/config"
+```
+
+Step 15 reading: the check may show a diff only in `metadata.managedFields` (the field owner is now `kubectl-create`); that is not drift. **Any diff under `spec` is drift: stop and compare with `$WORK/sts-before.yaml`; do not run the tagged task for real.** No `--save-config` is needed while the task uses a strategic-merge patch; revisit this if the task ever switches to apply or server-side apply.
+
+If the pod was rolled anyway (the uid changed), PostgreSQL restarts from the same volume within a minute or two; check that all apps reconnect.
+
+**If step 13 printed STOP:** nothing was deleted; fix the cause and rerun steps 12 and 13.
+
+**If step 13 fails after the orphan delete:** the pod keeps running (orphaned). If the delete itself timed out, check `kc -n apps get sts postgresql`: while it still exists wait; once it is `NotFound`, run `kc -n apps create -f "$WORK/sts-new.json"` (or the tagged playbook run, `ansible-playbook infra/playbooks/50_apps_infra.yml --tags postgresql-statefulset`). While the StatefulSet is missing nobody restarts a crashed pod, so do not leave this state.
+
+#### V. Verify and record
+
+`kc -n apps get pods`, data-service `/actuator/health`, the PostgreSQL panels in Grafana, no new alerts. Record the sizes, the P3 headroom and the timeline in homelab#359 and homelab-data-service#57, delete the `pre-expand-359` snapshot a few days later, and update the spec wording (docs/100-web-analytics.md §7.3 and R6 still say "5 Gi").
+
+**Residual risks.** (1) If an mba node is lost for a long time, Longhorn rebuilds the second replica, possibly onto an SD-card node (raspi5; raspi4 until 2026-12-12) with little headroom; node or disk tags for Longhorn are a separate issue. (2) Block-level usage is larger than the filesystem usage because the 7 daily snapshots keep their blocks and trim never touches valid snapshots; the size reduction work is homelab-data-service#57. (3) Follow-up (checkbox on homelab#359): a PVC filesystem alert keyed on `kubelet_volume_stats_*`, not on the Longhorn actual size.
+
 ### Backup & rollback for image updates (Open WebUI, LiteLLM, n8n, PostgreSQL, cloudflared)
 
 All 8 platform images (the 5 in this runbook, plus postgres-exporter, mosquitto, and
@@ -2741,17 +4254,10 @@ Re-run the rollout (`ansible-playbook infra/playbooks/54_club_assistant.yml` aft
 image tag) to scale the Deployment back up with the new image — do not `scale --replicas=1`
 manually onto the old image.
 
-> **Gotcha:** never run `ansible-playbook infra/playbooks/54_club_assistant.yml --check` while
-> Open WebUI is scaled to 0. The playbook's rollout-wait task ("Open WebUI Rollout warten") polls
-> `status.availableReplicas == spec.replicas` with `retries: 30` / `delay: 10` (a 300s budget).
-> `--check` mode never actually applies the Deployment back to `replicas: 1`, so the condition
-> never becomes true and the play stalls through the full 300s retry budget before failing.
-> Observed 2026-08-29: a `--check` run against a scaled-to-0 Deployment stalled through that
-> budget as part of an observed ~12 min Open WebUI downtime window; `kubectl apply -f
-> cluster/apps/open-webui/{pvc,deployment,service}.yaml` recovered it directly, and the playbook
-> re-run afterwards reported `changed=0` (idempotent). For a scaled-to-0 restore or upgrade,
-> apply the manifests directly with `kubectl apply` first, then run `54_club_assistant.yml`
-> afterwards for idempotency — never use `--check` as the first step while replicas=0.
+> **Note:** a `--check` run of `54_club_assistant.yml` while Open WebUI is scaled to 0 no longer hangs
+> (#58): the rollout wait uses the `kubectl rollout status` conditions, which `replicas: 0` meets at once.
+> The check says nothing about the start of the new pod; a real run waits up to 900 s for it. If the
+> wait ends in an error, the rollout itself continues: `kubectl -n apps rollout status deploy/open-webui`.
 
 Optional no-downtime pre-copy of `webui.db` only, useful if you want a snapshot *before* scaling
 to 0 (e.g. to diff schema before/after):
@@ -2769,6 +4275,140 @@ This pre-copy covers `webui.db` only, not `vector_db`/`uploads` — it does not 
 `open-webui-data.tgz` backup above. If you restore from it alone, it must be copied back as
 `/app/backend/data/webui.db` specifically, with any `webui.db-wal` / `webui.db-shm` files next to
 it removed first.
+
+#### App database CONNECT restriction (#163)
+
+`59_app_services.yml` revokes CONNECT from PUBLIC on `homelabdb`, `litellm`, `data_service`,
+`device_service` and `mcp_hub` (task "App databases — revoke CONNECT from PUBLIC (#163)"). The
+owning role and superusers can still connect; every other role gets `permission denied`. The task
+fails if one of these databases is owned by a superuser: a database recreated without `OWNER <role>`
+would otherwise lock its app out. Sessions that were already open stay connected, so restart the
+clients after the first run.
+
+```bash
+# expect t only for each role on its own database
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U postgres -tAc "SELECT r.rolname, d.datname, has_database_privilege(r.rolname, d.datname, 'CONNECT') FROM pg_roles r CROSS JOIN pg_database d WHERE r.rolname IN ('homelab','litellm','data_service','device_service','mcp_hub','club_assistant') AND d.datname IN ('homelabdb','litellm','data_service','device_service','mcp_hub') ORDER BY 1,2"
+# a real cross-database attempt must fail with "permission denied for database"
+kubectl -n apps exec postgresql-0 -c postgresql -- psql -U litellm -d homelabdb -c 'select 1'
+```
+
+Rollback: revert the change in `59_app_services.yml` first, otherwise the next run revokes again. Then
+run `GRANT CONNECT ON DATABASE <db> TO PUBLIC` as `postgres` for each database.
+
+#### device-service database separation (#153)
+
+**Overview:** the separation lands in two steps; only step B needs the downtime window.
+
+- **Step A — homelab#392 (safe at any time):** playbook `59_app_services.yml` creates the
+  `device_service` role and the empty `device_service` database, already covered by the #163
+  CONNECT revoke above. Nothing consumes the role or the database yet, so step A can be merged
+  and run at any time.
+- **Step B — the cutover (the window below):** `device-service-secrets` is switched to the new
+  `device_service` role (step B, homelab#393) and merged inside the window, together with device-service's
+  `DB_URL` change (doemefu/homelab-device-service#131). Step B must not merge early: with the
+  secret switched but `DB_URL` still on `homelabdb`, device-service would come back up against
+  `homelabdb`, authenticated as `device_service` — a role with no CONNECT there since the #163
+  revoke — and crash-loop on its next restart.
+
+**Preconditions:**
+
+- Step A (homelab#392) is merged and playbook 59 has run — the `device_service` role and the empty
+  `device_service` database exist, and the #163 revoke is live.
+- Step B (homelab#393, the `device-service-secrets` repoint) and the device-service `DB_URL` PR
+  (doemefu/homelab-device-service#131) are reviewed but not merged.
+- No other device-service image change is pending.
+- `flux suspend image update device-service` is mandatory for the window: no device-service
+  merge of any kind from window start until the `DB_URL` change is applied. device-service's read
+  authorization and audience check (doemefu/homelab-device-service#130) landed and soaked
+  before step A.
+- The final `device_service_mqtt_password` (and the Influx token, if done) is in the vault
+  before the window. Once Mosquitto phase 1 (#122) is live, the window's playbook-59 run must
+  not carry a changed MQTT value — a rotation is vault → playbook 50 → playbook 59 →
+  device-service pod delete — and do not rotate `device_service_mqtt_password` between the
+  window and Mosquitto phase 1.
+- Do not swap the ssh Cloudflare Access policy that day (off-LAN kubectl runs through
+  `ssh.furchert.ch`): run the window on the LAN, or keep ssh Access unchanged.
+- Off-LAN: open the SSH forward ("Off-LAN kubectl / Ansible Access"), then
+  `export KUBECONFIG=$HOME/.kube/config` and `kubectl config use-context tunnel`, so `k`, `pg`
+  and `flux` all reach the cluster through it; run playbook 59 with
+  `-e kubeconfig="$HOME/.kube/config"`. If the forward drops mid-window, nothing is lost, but do
+  not assume the window state: after reconnecting, check that `flux get kustomization device-service`
+  shows `SUSPENDED True` and, during the window, `k get deploy device-service -o jsonpath='{.spec.replicas}'`
+  prints `0`, and rerun any step that did not complete before continuing with the dump.
+- Check `devices` for junk `terraN` rows and decide what happens to them before the dump.
+
+**Window steps:** device-service stays scaled down for the whole block, so nothing writes to
+`homelabdb` while the copy runs; `<ts>` is the `backups/<YYYY-MM-DD_HHMMSS>/` directory created
+for this window.
+
+```bash
+[ -n "$ZSH_VERSION" ] && setopt interactivecomments   # zsh: treat pasted "# ..." as comments
+k() { kubectl -n apps "$@"; }; pg() { k exec postgresql-0 -c postgresql -- "$@"; }   # functions, not variables: zsh does not word-split $VAR
+flux suspend kustomization device-service && flux suspend image update device-service
+flux get kustomization device-service                       # SUSPENDED True
+k scale deploy/device-service --replicas=0
+k wait --for=delete pod -l app=device-service --timeout=120s
+pg psql -U postgres -d homelabdb -tAc "select (select count(*) from devices),(select max(id) from devices),(select count(*) from schedules),(select max(id) from schedules),(select max(version) from flyway_schema_history_device)"   # record the source row
+pg psql -U postgres -tAc "select rolname, rolsuper, rolcreaterole, rolcreatedb, rolbypassrls, oid = (select datdba from pg_database where datname = 'homelabdb') from pg_roles where rolcanlogin and rolname <> 'postgres' and has_database_privilege(oid, 'homelabdb', 'CONNECT')"   # expect one row (PUBLIC CONNECT is revoked, #163), the homelab_db_username login: f|f|f|f|t = not superuser, owns homelabdb
+# while the session is open: run the password-hash census (auth-service DEPLOYMENT.md "Password policy and hashing cost")
+# merge step B (homelab#393, Secret repoint), then the owner runs playbook 59
+pg pg_dump -U postgres -Fc -d homelabdb -t public.devices -t public.schedules -t public.flyway_schema_history_device -f /tmp/device.dump
+pg pg_restore -U postgres --role=device_service --no-owner --no-acl --single-transaction --exit-on-error -d device_service /tmp/device.dump
+pg psql -U postgres -d device_service -tAc "select (select count(*) from devices),(select max(id) from devices),(select count(*) from schedules),(select max(id) from schedules),(select max(version) from flyway_schema_history_device)"   # must equal the source row
+pg psql -U postgres -d device_service -c '\dt' -c '\ds'    # owner device_service; sequences present
+k exec postgresql-0 -c postgresql -- cat /tmp/device.dump > ~/informatik/homelab/backups/<ts>/device-cutover.dump && pg rm /tmp/device.dump
+# merge the device-service DB_URL PR (doemefu/homelab-device-service#131)
+flux resume kustomization device-service && flux reconcile kustomization device-service --with-source
+k get deploy device-service -o jsonpath='{.spec.replicas} {.spec.template.spec.containers[0].env[?(@.name=="DB_URL")].value}'   # expect restored replicas and the new DB_URL
+flux resume image update device-service
+```
+
+**Verification:** with device-service back up:
+
+- Counts and max ids equal the source row: the select against `device_service` returns the same
+  row that was recorded from `homelabdb` before the copy.
+- `flyway_schema_history_device` shows the three migrations V1–V3 (max `version` 3) — nothing
+  newer ran.
+- `\dt` and `\ds` show the tables and sequences owned by `device_service`, and the sequences
+  are present.
+- The dashboard device page loads and a light toggle works.
+
+**Rollback:**
+
+1. Suspend Flux and scale device-service down as in the window (k and pg as defined at the
+   top of the window block):
+
+   ```bash
+   flux suspend kustomization device-service && flux suspend image update device-service
+   k scale deploy/device-service --replicas=0
+   k wait --for=delete pod -l app=device-service --timeout=120s
+   ```
+
+2. Write the post-cutover rows back into `homelabdb`. First check the Flyway history; abort the
+   rollback if `device_service` holds a version newer than V3 (the copy-back presumes the V1–V3
+   schema). The data-only dump's SEQUENCE SET entries carry the sequence values:
+
+   ```bash
+   pg psql -U postgres -d device_service -tAc "select max(version::int) from flyway_schema_history_device"   # must be 3
+   pg pg_dump -U postgres -Fc --data-only -d device_service -t public.devices -t public.schedules -f /tmp/device-back.dump
+   pg psql -U postgres -d homelabdb -v ON_ERROR_STOP=1 -c 'TRUNCATE devices, schedules'
+   HL_OWNER=$(pg psql -U postgres -d homelabdb -tAc "select tableowner from pg_tables where schemaname = 'public' and tablename = 'devices'")   # the homelab_db_username role
+   pg pg_restore -U postgres --role="$HL_OWNER" --data-only --single-transaction --exit-on-error -d homelabdb /tmp/device-back.dump
+   pg rm /tmp/device-back.dump
+   ```
+
+3. Revert step B (homelab#393); the owner runs playbook 59.
+4. Revert the device-service `DB_URL` PR.
+5. Resume and reconcile, then lift the image-automation freeze: `flux resume kustomization device-service && flux reconcile kustomization device-service --with-source && flux resume image update device-service`.
+
+**Afterwards:**
+
+- Rotate `homelab_db_password` after the cutover: vault → playbook 59 → `kubectl -n apps delete
+  pod -l app=auth-service` right away, since Hikari's 30-minute `maxLifetime` would otherwise
+  fail new connections. Batch the rotation with the next auth-service rollout, as the restart
+  clears the login throttle's known-good list.
+- Keep the old `devices`, `schedules` and `flyway_schema_history_device` tables in `homelabdb`
+  until the owner confirms the cleanup.
 
 #### LiteLLM (Postgres `litellm` database)
 
@@ -2917,8 +4557,12 @@ If no reconnect shows up within about 2 minutes, force it: `kubectl -n apps dele
   kubectl -n apps exec -it postgresql-0 -c postgresql -- psql -U postgres -c "CREATE DATABASE litellm OWNER litellm;"
   kubectl -n apps cp ~/homelab-backups/<date>/litellm.dump postgresql-0:/tmp/litellm.dump -c postgresql
   kubectl -n apps exec postgresql-0 -c postgresql -- pg_restore -U postgres -d litellm --no-owner --role=litellm /tmp/litellm.dump
+  # Version rollback: leave this line out (see "LiteLLM" -> "Upgrade" -> Rollback)
   kubectl -n apps scale deploy/litellm --replicas=1
   ```
+  A database recreated with `CREATE DATABASE`, or restored from a `pg_dumpall` taken before #163, gets the
+  default ACL back, with CONNECT for PUBLIC:
+  re-run `ansible-playbook infra/playbooks/59_app_services.yml` afterwards (#163, "App databases").
 - **PostgreSQL image revert** — pick the path that matches how far the upgrade progressed:
   - (a) **Tag revert only**, safe while `ALTER EXTENSION vector UPDATE;` has **not** yet been run
     against `club_assistant` (the underlying PG minor bump is on-disk compatible either way).
@@ -2948,7 +4592,7 @@ backups and for every restore.
 
 | Component | Artifacts | Consistency |
 |-----------|-----------|-------------|
-| `postgresql` | `pg-dumpall.sql.gz` plus one `pg-<db>.dump` per database — the list comes from the server at run time (today: `homelabdb`, `n8n`, `litellm`, `club_assistant`; `mcp_hub` excluded by design, #171: restore = playbook 59 + `mcp-hub login`, see "mcp-hub token store and the Outlook account" (m)). `pg-dumpall.sql.gz` is written with `--clean`; PostgreSQL 17 still emits `DROP DATABASE IF EXISTS mcp_hub` for the excluded database, so restoring it onto a running instance deletes the token store — afterwards run (m) (playbook 59, then the login) | application-consistent (`pg_dumpall --clean --if-exists --exclude-database=mcp_hub`, `pg_dump -Fc`) |
+| `postgresql` | `pg-dumpall.sql.gz` plus one `pg-<db>.dump` per database — the list comes from the server at run time (today: `homelabdb`, `n8n`, `litellm`, `club_assistant`, `data_service`, `device_service`; `mcp_hub` excluded by design, #171: restore = playbook 59 + `mcp-hub login`, see "mcp-hub token store and the Outlook account" (m)). `pg-dumpall.sql.gz` is written with `--clean`; PostgreSQL 17 still emits `DROP DATABASE IF EXISTS mcp_hub` for the excluded database, so restoring it onto a running instance deletes the token store — afterwards run (m) (playbook 59, then the login) | application-consistent (`pg_dumpall --clean --if-exists --exclude-database=mcp_hub`, `pg_dump -Fc`) |
 | `influxdb2` | `influxdb2-backup.tgz` | application-consistent (`influx backup`); the run fails if a shard directory on disk has no matching shard archive |
 | `n8n` | `n8n-workflows.json`, `n8n-credentials.json`, `n8n-data.tgz` | exports application-consistent; PVC archive crash-consistent unless `--quiesce` |
 | `open-webui` | `open-webui-data.tgz` | crash-consistent unless `--quiesce` |
@@ -2976,6 +4620,11 @@ Run it **on the LAN**. `n8n-data.tgz` and `open-webui-data.tgz` are hundreds of 
 few gigabytes streamed through `kubectl exec`; pushing that through the Cloudflare Tunnel
 port-forward has timed out before (see "Off-LAN kubectl / Ansible Access"). Off-LAN, combine
 `--context tunnel` with `--only` for the small components.
+
+After a complete, successful run (all six components) the script records the run on raspi5 with
+`homelab-backup-mark app-data` over SSH (#301, "Backup freshness and integrity signals (#301)");
+`--mark-host USER@HOST` and `--ssh-config FILE` change how it gets there, `--no-mark` skips it. A
+failed mark only warns.
 
 `--quiesce` scales `open-webui` and `n8n` to 0 replicas for the duration of their PVC archive and
 always scales them back to the previous replica count — on success, on failure and on Ctrl-C.
@@ -3133,13 +4782,63 @@ after the fact:
 #### Status
 
 ```bash
-flux check
+flux check   # Flux CLI >= 2.10 wants Kubernetes >= 1.35: until then it prints ✗ for the Kubernetes version and exits 1
+             # even with healthy controllers; check them with `kubectl -n flux-system get deploy -o wide` + `flux get all -A`
 flux get sources git -n flux-system
 flux get kustomizations -n flux-system
 flux get image repositories -n flux-system
 flux get image policy -n flux-system
 flux get image update -n flux-system
 ```
+
+#### Stored API versions (before a Flux minor upgrade)
+
+Flux minor upgrades drop old API versions from the CRDs (2.9 drops `image.toolkit.fluxcd.io/v1beta2` and
+`notification.toolkit.fluxcd.io/v1beta2`; [upgrade procedure](https://github.com/fluxcd/flux2/discussions/5572)). The
+CRD apply fails if a Flux CRD's `status.storedVersions` lists a version the new CRDs no longer serve, and a Kustomization
+fails if one of its manifests uses a dropped version. Run both checks after an API migration of the manifests (#288)
+and before every Flux minor upgrade (#292, #296).
+
+1. Git, on the Mac, from the repo root (`flux migrate -f` resolves the path against the working directory), no cluster
+   access. Use `-f cluster`, never `-f .`: the tool reads every YAML file under the path, and the repo root holds
+   encrypted secret files (`cluster/` holds none). The dry run exits 0 either way, so read its output; the `rg` line is
+   the scriptable check (it exits 1 when clean, so negate it in a script: `! rg …`).
+
+   ```bash
+   KUBECONFIG=/dev/null flux migrate -v 2.9 -f cluster --dry-run   # -v <target minor>; expect "no custom resources found that require migration"
+   rg -n --glob '!*.sops.*' 'toolkit\.fluxcd\.io/v[0-9]+(alpha|beta)[0-9]*' cluster/   # expect no output (an Alert/Provider on v1beta3 is still fine on 2.9)
+   ```
+
+2. Cluster, on the Mac with `kubectl`, `jq` and Flux CLI >= 2.9.0 (cluster-mode `flux migrate` reads each CRD's storage
+   version from the cluster, so a newer CLI is fine). LAN: default `KUBECONFIG`; off-LAN: the `tunnel` context, see
+   "Off-LAN kubectl / Ansible Access". Only when the cluster is healthy and the Kustomization `apps` is Ready at the
+   commit that carries the manifest change.
+
+   ```bash
+   # Stored versions vs storage version of every Flux CRD
+   kubectl get crd -o json | jq -r '.items[] | select(.spec.group | endswith(".fluxcd.io"))
+     | [.metadata.name, (.status.storedVersions | join(",")), ([.spec.versions[] | select(.storage) | .name] | join(","))]
+     | @tsv' | column -t
+
+   flux migrate   # rewrites every Flux object in its storage version, then trims storedVersions; idempotent, needs cluster-admin
+
+   # Pass/fail: errors on an empty list and names every CRD left to migrate; -e also fails on no input (failed kubectl)
+   kubectl get crd -o json | jq -e -r '[.items[] | select(.spec.group | endswith(".fluxcd.io"))] as $crds
+     | [$crds[] | select(.status.storedVersions != [.spec.versions[] | select(.storage) | .name]) | .metadata.name] as $bad
+     | if ($crds | length) == 0 then error("no Flux CRDs found")
+       elif ($bad | length) > 0 then error("storedVersions not migrated: \($bad | join(", "))")
+       else "OK: \($crds | length) Flux CRDs store only their storage version" end'
+
+   # The image objects' managedFields name only the v1 API (flux migrate rewrites them too)
+   kubectl get imagerepositories,imagepolicies,imageupdateautomations -A --show-managed-fields -o json \
+     | jq -e '[.items[].metadata.managedFields[]?.apiVersion] | unique == ["image.toolkit.fluxcd.io/v1"]'
+   ```
+
+   Expected on Flux 2.8.5: `OK: 14 Flux CRDs`, with source (6 CRDs) `v1`, `kustomizations` `v1`, `helmreleases` `v2`,
+   `alerts` and `providers` `v1beta3`, `receivers` `v1`, `imagepolicies`, `imagerepositories` and
+   `imageupdateautomations` `v1`. Each is the only version its CRD serves in Flux 2.9.6. If the managedFields check
+   prints `false`: confirm `apps` is Ready at the commit with the v1 manifests, run `flux migrate` again (it rewrites
+   managedFields), then repeat the check.
 
 #### Force Reconciliation
 
@@ -3198,7 +4897,8 @@ ssh raspi5 "sudo restic snapshots \
   --repo /var/lib/backup/restic-repo \
   --password-file /etc/restic-password"
 
-# Integrity check
+# Integrity check (structure only; add --read-data to read back every pack — the nightly run
+# already reads one seventh of them, see "Backup freshness and integrity signals (#301)")
 ssh raspi5 "sudo restic check \
   --repo /var/lib/backup/restic-repo \
   --password-file /etc/restic-password"
@@ -3212,6 +4912,30 @@ ssh raspi5 "sudo /usr/local/bin/homelab-backup.sh"
 
 A manual run exits with "another backup run is active" while the 03:00 cron or a
 `scripts/copy-restic-repo.sh` copy holds `/var/lock/homelab-backup.lock` — wait and run it again.
+
+#### Backup log and restic version (#94)
+
+The cron appends each run's output to `/var/log/homelab-backup.log` on raspi5;
+`/etc/logrotate.d/homelab-backup` rotates it weekly and keeps 8 rotated weeks, compressed from the second one on.
+
+restic comes from the Ubuntu 24.04 archive: `storage_restic_version` (`0.16.4-2ubuntu0.24.04.*`, an fnmatch
+pattern) in `infra/roles/storage/defaults/main.yml`, installed on every node. Every Ubuntu security rebuild of
+0.16.4 matches and needs no bump; the release-pocket build `0.16.4-2` does not. The pattern is stricter than the
+range the owner approved (`0.16.4-*`, 2026-11-07, an exception to the exact-pin rule). If Ubuntu moves restic to a
+new upstream version (0.16.5, 0.17, ...), unattended-upgrades installs it and `10_base.yml` then fails at
+"Restic installieren" on every node: the installed version no longer matches and apt refuses the downgrade. A fresh
+node fails the same way once no matching build is left in the index. Fix: a deliberate bump:
+
+```bash
+ssh raspi5 "apt-cache policy restic"          # Installed / Candidate
+# set storage_restic_version to the new pattern (e.g. "0.17.0-1ubuntu0.24.04.*"), then (off-LAN: ANSIBLE_SSH_ARGS prefix, see "Off-LAN kubectl / Ansible Access")
+ansible-playbook infra/playbooks/10_base.yml --tags storage --check --diff
+ansible-playbook infra/playbooks/10_base.yml --tags storage
+ssh raspi5 "sudo logrotate -d /etc/logrotate.d/homelab-backup"   # dry run of the snippet
+ssh raspi5 'sudo logrotate -d /etc/logrotate.conf >/dev/null 2>&1; echo rc=$?'   # full config incl. all snippets: rc=0
+```
+
+Check the pattern against `apt-cache policy restic` before rebuilding a node (`docs/090-disaster-recovery.md` §3).
 
 #### Restore Test (Non-Destructive)
 
@@ -3252,11 +4976,12 @@ The repository lives on raspi5's root SD card — the disk it protects. `scripts
 pulls a byte-identical copy into the Mac backup folder, next to the app-data dumps. Interim until
 an external SSD or an off-site target exists (#161; owner decision 2026-11-02: Mac folder for now).
 
-- **Read-only on the node.** rsync runs on raspi5 as the sender only (`sudo`, because the
+- **Read-only on the repository.** rsync runs on raspi5 as the sender only (`sudo`, because the
   repository is root-only), under a **shared** `flock` on `/var/lock/homelab-backup.lock` — the lock
   `homelab-backup.sh` takes exclusively. A copy never overlaps a backup or `forget --prune`, and a
-  backup never starts in the middle of a copy. The only thing it may create on the node is the
-  empty lock file itself (tmpfs, after a reboot).
+  backup never starts in the middle of a copy. The only node writes are the empty lock file
+  (tmpfs, after a reboot) and, after a successful copy, the freshness marker
+  (`homelab-backup-mark restic-copy`, #301; `--no-mark` skips it).
 - **No password.** The repository is encrypted by restic and copied as is. The copy still holds
   the k3s datastore with every cluster Secret (restic-encrypted): directories mode 700, files 0400,
   outside every git repo, never uploaded.
@@ -3339,6 +5064,9 @@ Record the result in the restore-test log below.
 
 #### Full Restore (Disaster Recovery)
 
+The order of a whole rebuild (which playbook, which restore, what is not recoverable) is in
+`docs/090-disaster-recovery.md`; the blocks below are its restic steps.
+
 **raspi5's disk is lost** (the repository went with it): restore the newest Mac copy (#91) onto the
 new disk **before** the storage role runs. `10_base.yml` runs `restic init` unless
 `/var/lib/backup/restic-repo/config` exists, and a freshly initialised repository has a different
@@ -3347,8 +5075,15 @@ key — never copy into one, and never use `--delete` for this push.
 ```bash
 # after 00_bootstrap.yml on the new SD card, ideally before 10_base.yml
 COPY="$(ls -d ~/informatik/homelab/backups/restic/2*/ | tail -n 1)repo"
-# 1) only if 10_base.yml already ran (it initialised a new, empty repository): move it aside
-ssh ansible@192.168.1.61 "sudo -n test -e /var/lib/backup/restic-repo/config && sudo -n mv /var/lib/backup/restic-repo /var/lib/backup/restic-repo.fresh || true"
+# 1) only if 10_base.yml already ran: move its freshly initialised repository aside. Only a
+#    repository WITHOUT snapshots is moved (restic init writes none); anything else stops here.
+ssh ansible@192.168.1.61 'if sudo -n test -e /var/lib/backup/restic-repo/config; then
+  if [ -z "$(sudo -n find /var/lib/backup/restic-repo/snapshots -type f -print -quit)" ]; then
+    sudo -n mv /var/lib/backup/restic-repo "/var/lib/backup/restic-repo.fresh-$(date +%Y%m%d%H%M%S)"
+  else
+    echo "STOP: /var/lib/backup/restic-repo holds snapshots — not a fresh repository; inspect it (restic snapshots) before going on"; exit 1
+  fi
+fi'
 # 2) empty target directory; the push runs only if it really is empty
 ssh ansible@192.168.1.61 "sudo -n install -d -m 0750 /var/lib/backup && sudo -n install -d -m 0700 /var/lib/backup/restic-repo"
 if ssh ansible@192.168.1.61 'sudo -n test ! -e /var/lib/backup/restic-repo/config && test -z "$(sudo -n find /var/lib/backup/restic-repo -mindepth 1 -print -quit)"'; then
@@ -3358,9 +5093,27 @@ else
 fi
 ```
 
-Then `10_base.yml` (writes `/etc/restic-password`, skips `restic init`) and the steps below.
+Then `10_base.yml` (writes `/etc/restic-password`, skips `restic init`) and the steps below. A
+moved-aside `restic-repo.fresh-*` directory holds no snapshots; delete it once the restore worked.
 
-Only when k3s is stopped and node is freshly provisioned:
+**New SD card** (k3s not installed yet — nothing to stop or start; `20_k3s.yml` starts k3s on the
+restored datastore afterwards). Pick the newest snapshot taken **before** the failure:
+
+```bash
+ssh raspi5 "sudo restic snapshots --repo /var/lib/backup/restic-repo --password-file /etc/restic-password"
+ssh raspi5 "sudo restic restore <snapshot-id> \
+  --repo /var/lib/backup/restic-repo \
+  --password-file /etc/restic-password \
+  --target /"
+# restic recreates server/ (for server/token) but not server/db/
+ssh raspi5 "sudo install -d -m 0700 /var/lib/rancher/k3s/server/db"
+ssh raspi5 "sudo cp /var/lib/backup/k3s-state.db /var/lib/rancher/k3s/server/db/state.db"
+ssh raspi5 "sudo rm -f /var/lib/rancher/k3s/server/db/state.db-wal /var/lib/rancher/k3s/server/db/state.db-shm /var/lib/backup/k3s-state.db"
+# then: ansible-playbook infra/playbooks/20_k3s.yml -l raspi5   (same k3s_token as before)
+```
+
+**Same card, k3s installed** (e.g. a damaged datastore; never a new card on which `20_k3s.yml`
+already ran):
 
 ```bash
 # Stop k3s
@@ -3380,6 +5133,250 @@ ssh raspi5 "sudo rm -f /var/lib/rancher/k3s/server/db/state.db-wal /var/lib/ranc
 # Start k3s
 ssh raspi5 "sudo systemctl start k3s"
 ```
+
+---
+
+## Platform Upgrade Train (#285)
+
+Order and gates for Epic #65. One hop = one row = one maintenance window. For every hop: work through
+the common gate, then the gate of the component. The child issue holds the details of its hop.
+
+### Hop order
+
+Versions checked on 2026-12-22. Take the newest patch of the same minor on the day, except Longhorn
+1.11 (see the matrix).
+
+| # | Component | From → to | Needs before it | Duration | Way back | Issue |
+|---|---|---|---|---|---|---|
+| 1 | Longhorn | 1.7.2 → 1.8.2 | – | B | **none** | #286 |
+| 2 | Longhorn | 1.8.2 → 1.9.2 | 1 | B | **none** | #286 |
+| 3 | cert-manager | 1.17.1 → 1.18.6 | – | C | yes | #287 |
+| 4 | cert-manager | 1.18.6 → 1.19.6 | 3 | C | yes | #287 |
+| 5 | k3s | 1.32.13 → 1.33.13+k3s2 | 2 | A | datastore restore | #289 |
+| 6 | kube-prometheus-stack | 69.3.1 → 96.9.1 | – | D | partly (Grafana) | #290 |
+| 7 | Longhorn | 1.9.2 → 1.10.5 | 2 | B | **none** | #293 |
+| 8 | Longhorn | 1.10.5 → 1.11.2 | 7 | B | **none** | #293 |
+| 9 | k3s | 1.33 → 1.34.13+k3s1 | 4, 5, 6, 8 | A | datastore restore | #291 |
+| 10 | Longhorn | 1.11.2 → 1.12.2 | 8, 9 | B | **none** | #293 |
+| 11 | k3s | 1.34 → 1.35.12+k3s1 | 9, 10 | A | datastore restore | #295 |
+| 12 | Flux | 2.8.5 → 2.9.6 | 9 | E | yes | #292 |
+| 13 | Longhorn | 1.12.2 → 1.13.1 | 9, 10 | B | **none** | #293 |
+| 14 | cert-manager | 1.19.6 → 1.20.5 | 4 | C | yes | #294 |
+| 15 | cert-manager | 1.20.5 → 1.21.4 | 5, 14 | C | yes | #294 |
+| 16 | Flux | 2.9.6 → 2.10.2 | 11, 12 | E | **blocked by CRDs** | #296 |
+| 17 | k3s | 1.35 → 1.36.8+k3s1 | 11, 12, 15 | A | datastore restore | #297 |
+
+Any order that respects "Needs before it" is fine. Do not rest on 1.33 or 1.34: both are end of life.
+
+Duration: **A** 5–10 min per playbook run and node; the 1.32.13 hop took 7–20 min per node (#139).
+**B** 3–5 min playbook plus the engine upgrade, not measured yet. **C** 3–5 min. **D** 10–15 min.
+**E** not measured yet. Add about 10 min for the backups. Write the real time into the child issue.
+
+### Version matrix
+
+| Component | Kubernetes versions | Note |
+|---|---|---|
+| Longhorn 1.7.2 (live) | tested up to 1.30 | already outside its tested range |
+| Longhorn 1.8.2, 1.9.2 | tested 1.31–1.33 | |
+| Longhorn 1.10.5 | tested 1.30–1.33 | |
+| Longhorn 1.11.2 | tested 1.32–1.35 | bridge from 1.33 to 1.34; does **not** contain the fix for #362 |
+| Longhorn 1.11.3 | **needs ≥ 1.34** | not used: the chart metadata still says ≥ 1.25, but its CSI provisioner needs 1.34 |
+| Longhorn 1.12.2 | tested 1.34–1.37 | fixes the slow volume release on k3s ≥ 1.35.9 (longhorn#14182), and #362 per volume, once its engine is upgraded |
+| Longhorn 1.13.1 | needs ≥ 1.34, tested up to 1.36 | |
+| cert-manager 1.17, 1.18 | 1.29–1.33 | |
+| cert-manager 1.19 / 1.20 / 1.21 | 1.31–1.35 / 1.32–1.35 / 1.33–1.36 | 1.22.0 (2026-12-17): 1.34–1.38 |
+| Flux 2.8 / 2.9 / 2.10 | 1.33–1.35 / 1.34.1–1.36 / 1.35.2–1.37 | live 2.8.5 is outside its range until hop 5; 2.10 needs ≥ 1.36.1 on 1.36 |
+| kube-prometheus-stack 96.9.1 | ≥ 1.25 | chart metadata |
+
+Kubernetes end of life: 1.32 2026-02-28 · 1.33 2026-06-28 · 1.34 2026-10-27 · 1.35 2027-02-28 ·
+1.36 2027-06-28.
+
+Sources, all read on 2026-12-22: Longhorn "Best Practices" per version
+([1.12.2](https://longhorn.io/docs/1.12.2/best-practices/)) and
+[release notes](https://github.com/longhorn/longhorn/releases);
+[cert-manager supported releases](https://cert-manager.io/docs/releases/);
+[Flux release notes](https://github.com/fluxcd/flux2/releases) of 2.8.0, 2.9.0 and 2.10.0;
+[chart index](https://prometheus-community.github.io/helm-charts/index.yaml);
+[k3s channels](https://update.k3s.io/v1-release/channels);
+[Kubernetes patch releases](https://kubernetes.io/releases/patch-releases/). Check the row of your hop
+again on the day.
+
+### Once, before the first hop
+
+- [ ] Every node prints `cgroup2fs` for `stat -fc %T /sys/fs/cgroup`. From 1.35 on, the kubelet does not
+      start on cgroup v1.
+- [ ] Mac: helm-diff installed ("Local Tooling"); `kubectl` within one minor of the cluster, check again
+      before every k3s hop.
+- [ ] The self-heal for a lost pod network (#412) is live on both MacBooks. k3s fixes the cause only from
+      1.35.11 and 1.36.7 on, so hops 5 and 9 do not help.
+
+### Common gate (every hop)
+
+**1. Go or no-go.** One "no" = no hop today.
+
+- [ ] The PR of the hop is merged (Flux: ready, not merged), CI is green, and it bumps the pin and
+      `.github/helm-tracking/Chart.yaml` together. A k3s bump also changes both checksums.
+- [ ] Release notes of the target are read. No other change today, the last hop is at least 24 h old.
+- [ ] No snapshot (02:00), restic (03:00) or trim (05:00) job runs during the window.
+- [ ] Nodes `Ready`, no unhealthy pods, `flux get kustomizations -A` all `Ready`, `kubectl get cert -A`
+      all `True`, no alert firing except `Watchdog` and `InfoInhibitor`. `Watchdog` must be visible in
+      Alertmanager; if it is not, silence proves nothing.
+- [ ] kine compaction lag below 50k ("Early warning: `K3sDatastoreLarge` (#150)").
+- [ ] Every attached volume is `healthy`. Two replicas for all except Prometheus (#407). **PostgreSQL on one
+      replica (#419) = no k3s and no Longhorn hop.**
+
+  ```bash
+  kubectl -n longhorn-system get volumes.longhorn.io -o custom-columns='PVC:.status.kubernetesStatus.pvcName,REPLICAS:.spec.numberOfReplicas,STATE:.status.state,HEALTH:.status.robustness,ENGINE:.status.currentImage'
+  ```
+
+- [ ] Both MacBooks are up for less than 324 000 s (3.75 d). They hard-reset at 432 000 s ("MacBook nodes:
+      controlled reboots (#102)", #367), and that must not fall into the window (up to 6 h) or the 24 h
+      after it.
+      Above the limit: reboot that node first, wait until all volumes are `healthy`, then start.
+
+  ```bash
+  for ip in 192.168.1.66 192.168.1.16; do ssh ansible@$ip "hostname; cut -d. -f1 /proc/uptime"; done
+  ```
+
+**2. Backup, and proof that it is readable.** On the LAN, right before the hop.
+
+- [ ] App data: `./scripts/backup-app-data.sh` exits 0, and `shasum -a 256 -c SHA256SUMS` prints only `OK`
+      ("App-data backups to the operator's Mac (#64)" → Verification).
+- [ ] Datastore: run "Manual Backup", then "Restore Test (Non-Destructive)" under "Backup (Restic)". The
+      integrity check prints `('ok',)`. Write the snapshot ID and the k3s version into the child issue.
+- [ ] Off the node: `./scripts/copy-restic-repo.sh` ends without an error.
+
+**3. Hop.** Run the playbook with `--check --diff` first (`20_k3s.yml`: `--check` only), read the output,
+then apply. The output shows more than this hop → stop. Two limits:
+
+- Never add `-v`: with it, `40_platform.yml` prints the tunnel token.
+- Hop 6: the Helm task of `41_monitoring.yml` hides its output (`no_log`), so the dry run shows none of the
+  chart changes. Compare the rendered charts in the hop PR instead (#290).
+
+**4. After.** Repeat the checks of step 1, then log in at `furchert.ch/dashboard` and open Grafana. Repeat
+the checks after 24 h; only then is the hop done. Post versions, times and results in the child issue.
+
+**Stop** when a check fails and the reason is not clear within 15 minutes, or when the same step fails
+twice. Do not start the next hop to repair this one. If the component has a way back, take it; if not,
+leave the cluster as it is, collect logs and fix forward. After a rollback, also revert the pin in git:
+the next playbook run would upgrade again.
+
+### Gate: k3s (hops 5, 9, 11, 17)
+
+- **Backup:** the datastore snapshot from the common gate is the only way back. It must come from the old
+  minor, taken in this window.
+- **Before:** "Upgrade Procedure" under "k3s", steps 1–3 (stale engines, two cloudflared replicas, keep the
+  old binary). The values in `40_platform.yml` fit the Traefik chart of the new release: 1.33.13+k3s2,
+  1.34.13 and 1.35.12 ship chart 40.
+- **Hop:** same section, steps 4–9: raspi5 first, then one MacBook at a time. An agent that stays down for
+  more than 5 minutes loses its pods to other nodes.
+- **After:** all nodes on the new version; `helm history traefik-crd -n kube-system` ends with `deployed`
+  and the Traefik CRDs exist (on the last hop an old job removed four of them, #139); on each MacBook
+  `ip -br a show flannel.1` and `ip route show dev flannel.1` show the device and one route per other node.
+- **Way back:** only the binary within one minor ("Rollback" in that section). Across a minor also the
+  datastore ([k3s docs](https://docs.k3s.io/upgrades/roll-back)); never rehearsed here: stop `k3s-agent` on
+  both MacBooks, put the old binary on all three nodes, restore the noted snapshot on raspi5 ("Full
+  Restore", "Same card, k3s installed"), then start the agents. Everything changed in the cluster since the
+  snapshot is lost, so decide within the window.
+- **Stop:** raspi5 is not `Ready` after 5 minutes → no agent is touched.
+
+### Gate: Longhorn (hops 1, 2, 7, 8, 10, 13)
+
+- **Backup:** there is no downgrade, and snapshots live on the same disks. The app-data dump is the only way
+  out: also run restore test (a) of "App-data backups to the operator's Mac (#64)".
+- **Before:** no volume is `faulted`; "Stale engines after an iscsid restart (#362)" prints `ok` everywhere
+  (needed before every k3s and Longhorn hop until all engines run 1.12.2);
+  all volumes run the engine image of the current version; at least 10 GB free on `/` of every node.
+  - Hop 7: every Longhorn CRD stores only `v1beta2`. This prints `OK` with the number of CRDs:
+
+    ```bash
+    kubectl get crd -o json | jq -e -r '[.items[] | select(.spec.group == "longhorn.io")] as $crds
+      | [$crds[] | select(.status.storedVersions != ["v1beta2"]) | .metadata.name] as $bad
+      | if ($crds | length) == 0 then error("no Longhorn CRDs found")
+        elif ($bad | length) > 0 then error("not migrated: \($bad | join(", "))")
+        else "OK: \($crds | length) Longhorn CRDs" end'
+    ```
+
+  - Hop 10: Longhorn now creates its own NetworkPolicies. Volumes must still attach afterwards.
+- **Hop:** `30_longhorn.yml`. Then upgrade the engine of every volume in the UI ("Longhorn UI (Internal
+  Only)", Volume → Upgrade Engine), one at a time, PostgreSQL last. Longhorn does not do this by itself.
+- **After:** the `ENGINE` column shows the new version for every volume; the three recurring jobs exist
+  ("Recurring Snapshots (#63)"); a volume attaches: restart Open WebUI and open it.
+- **Way back:** none. If only the pre-upgrade job failed, nothing has changed: `helm rollback` to the
+  previous revision.
+- **Hop 10, known problem:** Longhorn renews its webhook certificate once, and depending on timing all
+  `longhorn-manager` pods then crash-loop with `x509: certificate signed by unknown authority`. The playbook
+  shows nothing for up to 15 minutes, so watch the pods in a second terminal from the start:
+  `kubectl -n longhorn-system get pods -l app=longhorn-manager -w`. If it happens, do **not** roll back; follow
+  the [Longhorn guide](https://longhorn.io/kb/troubleshooting-webhook-ca-upgrade-deadlock/). Volumes keep
+  running. Then run `30_longhorn.yml` again (a timeout leaves the Helm release as failed); it must end without
+  an error before any engine is upgraded.
+- **Stop:** a volume is `degraded` for more than an hour, or one engine upgrade fails → leave the other
+  engines alone.
+
+### Gate: cert-manager (hops 3, 4, 14, 15)
+
+- **Backup:** the common gate is enough; the certificates are in the datastore.
+- **Before:** both ClusterIssuers `Ready`, no certificate expires within 14 days.
+- **Hop:** `40_platform.yml`; the chart upgrades its CRDs.
+  - Hop 15: the chart renames the metrics port of its Service. The hop PR also changes the port of the
+    ServiceMonitor `cert-manager` in `41_monitoring.yml` from `tcp-prometheus-servicemonitor` to
+    `http-metrics`, and `41_monitoring.yml` runs right after `40_platform.yml`. Otherwise `CertManagerDown`
+    fires after 15 minutes although cert-manager is healthy. After: `up{job="cert-manager"}` is 1.
+- **After:** `kubectl get clusterissuer` and `kubectl get cert -A` all `True`. Then prove that issuing works
+  (since 1.18, every renewal also creates a new private key):
+
+  ```bash
+  kubectl apply -f - <<'EOF'
+  apiVersion: cert-manager.io/v1
+  kind: Certificate
+  metadata: {name: upgrade-test, namespace: platform}
+  spec:
+    secretName: upgrade-test-tls
+    dnsNames: [upgrade-test.furchert.ch]
+    issuerRef: {name: letsencrypt-staging, kind: ClusterIssuer}
+  EOF
+  kubectl -n platform wait --for=condition=Ready certificate/upgrade-test --timeout=15m
+  kubectl -n platform delete certificate/upgrade-test secret/upgrade-test-tls
+  ```
+
+- **Way back:** `helm rollback cert-manager <revision> -n platform`. Existing certificates stay valid.
+  Hop 15: also put the old port name back and run `41_monitoring.yml` again.
+- **Stop:** the test certificate is not `Ready` after 15 minutes ("DNS-01 Challenge Debug").
+
+### Gate: Flux (hops 12, 16)
+
+- **Backup:** git holds the manifests, the datastore snapshot the objects.
+- **Before:** both checks of "Stored API versions (before a Flux minor upgrade)" pass. Hop 12: the unused
+  copy `cluster/flux-system/flux-system/gotk-components.yaml` is removed in its own PR.
+- **Hop:** the PR regenerates `cluster/flux-system/gotk-components.yaml`. **Merging it is the rollout**: Flux
+  updates itself from `main`. Merge only inside the window.
+- **After:** all controllers run the new version (`kubectl -n flux-system get deploy -o wide`),
+  `flux get all -A` is `Ready`, and the next image bump lands.
+- **Way back:** revert the PR. If Flux no longer reconciles, apply the old file by hand. Hop 16: 2.10 stores
+  `Alert` and `Provider` as `v1`, which the CRDs of 2.9 do not know, so the revert fails on them,
+  even though no such object exists here: the CRD status keeps `v1` as a stored version. Fix forward.
+- **Stop:** a Kustomization is not `Ready` after 15 minutes. The apps keep running without Flux.
+
+### Gate: kube-prometheus-stack (hop 6)
+
+- **Backup:** `grafana-data.tgz` from the common gate, plus a "Longhorn volume snapshot" of the Grafana PVC.
+- **Before:** read the
+  [upgrade notes](https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/UPGRADE.md)
+  from 70 to 96 against `cluster/values/kube-prometheus-stack.yaml`; 90 and 95 drop old values. Apply the
+  CRDs of the target version first, Helm does not.
+- **Hop:** `41_monitoring.yml`. Alerts are blind during the hop.
+- **After:** all targets `up`, all custom rules loaded, dashboards open, the metrics history is still there,
+  and a test alert arrives in Discord within a minute (Alertmanager port-forward: "Access"):
+
+  ```bash
+  curl -s -X POST -H 'Content-Type: application/json' http://localhost:9093/api/v2/alerts \
+    -d '[{"labels":{"alertname":"UpgradeTest","severity":"warning"}}]'
+  ```
+
+- **Way back:** `helm rollback kube-prometheus-stack <revision> -n monitoring`; the new CRDs stay. Grafana
+  migrates its database one way: scale it to 0 and restore the PVC before the old version starts.
+- **Stop:** the test alert does not arrive and the cause is not clear after 30 minutes → roll back.
 
 ---
 
@@ -3448,13 +5445,29 @@ wins logind's lexical merge and Ubuntu's file is left untouched.
 **Rollout order matters**: `10_base.yml` (logind delay) before `20_k3s.yml` (kubelet), and one node
 at a time — mba2 first, mba1 at least 60 minutes later.
 
+**Before the first rollout: check the storage.** The reboot script looks only at the uptime, not at the
+storage (known gap, #427). A node that is already up for more than 3.5 days reboots at its next slot
+after the rollout, even if it holds the only replica of a volume. On the first install the timer waits
+for that slot; if `/var/lib/systemd/timers/stamp-homelab-scheduled-reboot.timer` is left over from an
+earlier install, a missed slot is caught up **immediately** (`Persistent=true`). Every reboot of the node
+that runs PostgreSQL stops the database and everything that uses it for a few minutes, also with two
+replicas. Always use `-l <node>`, never both MacBooks at once. Order:
+
+1. Bring the PostgreSQL volume back to two replicas (#419: prune unused images on mba2, Longhorn then
+   rebuilds by itself) and wait for `healthy`:
+   `kubectl -n longhorn-system get volumes.longhorn.io -o wide`
+2. mba2. If step 1 takes too long and the 5-day mark of mba2 is near, mba2 can go first, as long as it
+   does not hold the only healthy replica of any volume.
+3. mba1 later: only with someone at home, and when every two-replica volume is `healthy` again after the
+   reboot of mba2. It then reboots about every 4 days.
+
 ```bash
 # mba2 first. --diff is safe here.
 ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags mac_tweaks --check --diff
 ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags mac_tweaks
 
-# 20_k3s.yml: --check only, NEVER --diff. k3s-agent.service.j2 embeds K3S_TOKEN, so a
-# diff of that template prints the token to the terminal and into any log.
+# 20_k3s.yml: --check only, no --diff. Before #156 k3s-agent.service.j2 embedded K3S_TOKEN;
+# the token-bearing tasks now run with diff: false, but keep --diff off for this playbook.
 ansible-playbook infra/playbooks/20_k3s.yml -l mba2 --check
 ansible-playbook infra/playbooks/20_k3s.yml -l mba2
 
@@ -3545,8 +5558,8 @@ mandatory gate above) — that means the reboot does not reset the T2 countdown,
 pointless reboot per cycle without preventing the reset:
 
 ```bash
-ansible-playbook infra/playbooks/10_base.yml -l <node> --tags mac_tweaks -e mac_tweaks_reboot_enabled=false
-ansible-playbook infra/playbooks/20_k3s.yml  -l <node> -e k3s_graceful_shutdown_enabled=false
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags mac_tweaks -e '{"mac_tweaks_reboot_enabled": false}'
+ansible-playbook infra/playbooks/20_k3s.yml  -l <node> -e '{"k3s_graceful_shutdown_enabled": false}'
 ```
 
 **If a warm reboot does not reset the T2 countdown**, the timer cannot prevent the reset — it can
@@ -3569,6 +5582,85 @@ Leaving it enabled also made `10_base.yml` fail on the Macs, because the service
 `state: started` and the `modprobe` task is unguarded (a `--check` run passes, a real run does
 not). The role's cleanup branch removes `/etc/watchdog.conf` and
 `/etc/modules-load.d/watchdog.conf` on the next run.
+
+### Pod network lost on a MacBook node (#412)
+
+**Symptom:** pods on mba1 or mba2 cannot reach pods on other nodes (timeouts, DNS errors), but the node
+stays `Ready` and SSH works. On the node, `ip -br a show flannel.1` reports no such device, or
+`ip route show dev flannel.1` is empty.
+
+**Cause:** the USB Ethernet adapter dropped off the bus for a moment. The kernel then removes flannel's
+VXLAN device, and flannel inside k3s v1.32.13 does not create it again. The k3s versions with the fix
+are in the upgrade procedure above and in the comments of
+[#412](https://github.com/doemefu/homelab/issues/412).
+
+**Manual fix** (running containers keep running):
+
+```bash
+ssh ansible@<mba-ip> "sudo systemctl restart k3s-agent"
+ssh ansible@<mba-ip> "ip -br a show flannel.1; ip route show dev flannel.1"   # device UP, one route per other node
+```
+
+**Self-heal** (`mac_tweaks` role, `files/homelab-overlay-check.py`): `homelab-overlay-check.timer` runs
+every minute. If the device or its routes are missing for 3 minutes, it restarts `k3s-agent`, at most
+once in 30 minutes and three times in 24 hours. It does nothing while the agent is stopped (maintenance)
+or has just started, while the node shuts down, while the node has no LAN address or default route, and
+while the API server is unreachable. The 3 minutes count only while the agent runs, the LAN is up and the
+API server answers, so a slow control plane after a power cut does not cause restarts. It never reboots
+the node. A reboot resets its counters.
+
+```bash
+ssh ansible@<mba-ip> "sudo journalctl -u homelab-overlay-check -n 20 --no-pager"   # what it did, or why it did not
+ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+```
+
+| Alert (all `warning`) | Meaning | Action |
+|---|---|---|
+| `NodeOverlayDown` | No pod network for 10 minutes, so the self-heal did not help | Log above, then the manual fix. `no restart: max_per_day`: the adapter keeps failing, replace it |
+| `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
+| `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
+
+**Known gap:** these alerts can stay silent. A second Alertmanager runs on another node, but two things
+exist only once: Prometheus' volume replica, which is on mba1 (#407), and the CoreDNS pod (check with
+`kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide`). If the node with CoreDNS loses the pod
+network but stays `Ready`, CoreDNS is not moved, and the other Alertmanager probably cannot resolve
+Discord. Only an off-cluster heartbeat covers these cases (#299).
+
+**Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
+`k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
+
+```bash
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check --check --diff
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check    # second run: changed=0
+ssh ansible@<mba-ip> "systemctl list-timers homelab-overlay-check.timer; cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+# expect homelab_overlay_up 1; then the same with -l mba1, then the alerts:
+ansible-playbook infra/playbooks/41_monitoring.yml
+```
+
+`--tags mac_tweaks` applies the whole role: the self-heal and also the scheduled reboot and the logind
+delay, and it restarts `systemd-logind` when those files change. Where they are missing (#367),
+`--check --diff` shows them as extra changes. Read "Before the first rollout" in "MacBook nodes:
+controlled reboots (#102)" first. To apply them without the self-heal, use
+`--tags mac_tweaks --skip-tags overlay_check`.
+
+**Drill** (mba2, not between 02:00 and 05:30). Pods on mba2 lose the pod network for up to 5 minutes; if
+auth-service runs there, no login works during that time:
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=mba2   # what the drill interrupts
+ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"
+# after 3 to 5 minutes: one restart in the log, homelab_overlay_up back to 1, NodeOverlayHealed in Discord
+```
+
+**Switch off** (one node at a time; JSON form, because `key=false` would be the string `"false"`):
+
+```bash
+# metrics and alerts only, no restarts
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_heal_enabled": false}'
+# remove everything (timer, units, script, metrics file)
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_check_enabled": false}'
+```
 
 ---
 
@@ -3611,6 +5703,38 @@ ssh ansible@<node> "sudo systemctl status k3s"
 ssh ansible@<node> "sudo systemctl status k3s-agent"
 ```
 
+#### Node is dead: pods stuck in Terminating (#408)
+
+When a node dies without a drain, Kubernetes evicts its pods after about 5 minutes, but cannot confirm
+that they are gone. Longhorn is set to resolve this for pods with a Longhorn volume
+(`nodeDownPodDeletionPolicy` in `cluster/values/longhorn.yaml`): it deletes the volume attachment, then
+force-deletes the pod, and the workload starts on another node. Pods without a Longhorn volume are not
+covered.
+
+```bash
+kubectl -n longhorn-system get settings.longhorn.io node-down-pod-deletion-policy   # delete-both-statefulset-and-deployment-pod
+kubectl get pods -A -o wide | grep Terminating
+kubectl -n longhorn-system logs -l app=longhorn-manager --prefix --tail=-1 --since=30m | grep 'on downed node'
+```
+
+- **Needs a healthy replica on another node.** It does not help Prometheus on mba1 (#407) or PostgreSQL
+  while its volume has one replica (#419), and not when the node stays `Ready` without a pod network (#412).
+- **Risk:** if the node is only cut off from the network and not dead, the pod runs twice until the
+  connection is back. What the cut-off side writes in that time is lost, and n8n can run workflows twice.
+  When you know that a node is cut off but still running, switch it off.
+- **A stopped `k3s-agent` has the same effect:** its containers keep running (`KillMode=process`), and
+  Longhorn starts second copies elsewhere. Drain a node before you stop the agent for more than a few
+  minutes.
+
+**Manual fallback,** if pods stay in `Terminating` for more than 15 minutes. Only when the node is really
+powered off (check it on site): the taint tells Kubernetes that nothing runs there any more.
+
+```bash
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+# once the node is back and Ready, remove it, otherwise nothing is scheduled there:
+kubectl taint node <node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute-
+```
+
 #### Longhorn volumes degraded
 
 ```bash
@@ -3625,10 +5749,10 @@ kubectl -n longhorn-system port-forward svc/longhorn-frontend 8080:80
 
 ```bash
 # Check cloudflared logs
-kubectl -n platform logs -l app=cloudflared --tail=100
+kubectl -n platform logs -l pod=cloudflared --prefix --tail=100
 
 # Verify ingress config
-kubectl -n platform get cm cloudflared-config -o yaml
+# no ConfigMap: the tunnel is remotely managed — routes = cf_ingress_body in infra/playbooks/40_platform.yml
 
 # Restart tunnel pod
 kubectl -n platform rollout restart deployment/cloudflared-cloudflare-tunnel-remote
@@ -3657,8 +5781,13 @@ ssh ansible@<node> "sudo systemctl status ssh"
 # Check UFW firewall
 ssh ansible@<node> "sudo ufw status"
 
+# Check for a fail2ban ban (see "fail2ban (#98)"). A banned client cannot run this from its own
+# address: go through the tunnel (ssh raspi5) or another node (both are in ignoreip), then
+# sudo fail2ban-client set sshd unbanip <ip>
+ssh ansible@<node> "sudo fail2ban-client status sshd"
+
 # Check SSH hardening
-ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/hardening.conf"
+ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/99-hardening.conf"
 ```
 
 ---
@@ -3690,7 +5819,7 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/hardening.conf"
 | Verify all pods Running | Daily | `kubectl get pods -A` |
 | Check node resource usage | Daily | `kubectl top nodes` |
 | Verify Longhorn volume health | Daily | `kubectl get volumes -n longhorn-system` |
-| Check backup status | Daily | Primarily automatic since #92 — `ResticBackupFailed` / `ResticBackupStale` / `LonghornRecurringJob*` alert to Discord. Manual cross-check: `ssh raspi5 "journalctl -t homelab-backup --since '24 hours ago'"` + `ssh raspi5 "journalctl -t homelab-backup -p err --since '24 hours ago'"` |
+| Check backup status | Daily | Primarily automatic since #92 — `ResticBackupFailed` / `ResticBackupStale` / `LonghornRecurringJob*` alert to Discord. A failed nightly `restic check` (#301) sets `homelab_backup_integrity_check_failed` — **not alerted** until `ResticIntegrityCheckFailed` is live, so keep the `-p err` check below. Manual cross-check: `ssh raspi5 "journalctl -t homelab-backup --since '24 hours ago'"` + `ssh raspi5 "journalctl -t homelab-backup -p err --since '24 hours ago'"` |
 | Verify Flux reconciliation | Daily | `flux check` |
 | Restart degraded Longhorn volumes | Weekly | Check Longhorn UI for degraded volumes |
 | Verify Longhorn recurring snapshot jobs fired | Weekly | `kubectl -n longhorn-system get recurringjobs.longhorn.io daily-snapshot metrics-snapshot-cleanup metrics-filesystem-trim` + `kubectl -n longhorn-system get snapshots.longhorn.io` (see "Recurring Snapshots (#63)" and "Excluded volumes: the metrics group (#101)" above) |
@@ -3699,7 +5828,7 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/hardening.conf"
 | Test backup restore | Monthly | App-data restore tests (see "App-data backups to the operator's Mac (#64)") + restic non-destructive restore test (see "Backup (Restic)") |
 | Copy the restic repository to the Mac | Monthly, with the app-data dumps, and before SD-card or node work | `./scripts/copy-restic-repo.sh` on the Mac, outside 02:00–03:44 (see "Off-node copy to the operator's Mac (#91)") |
 | Check restic repository size | Monthly | `ssh raspi5 "sudo du -sh /var/lib/backup/restic-repo"` |
-| Check app-data dump and restic copy freshness | Monthly | `ls -lt ~/informatik/homelab/backups/ ~/informatik/homelab/backups/restic/` on the Mac — **not alerted** (the Mac is not a cluster node, see "Backup alerting (#92)") |
+| Check app-data dump and restic copy freshness | At least every 4 weeks | `ls -lt ~/informatik/homelab/backups/ ~/informatik/homelab/backups/restic/` on the Mac; the runs mark `homelab_backup_offnode_last_success_timestamp_seconds{kind}` on raspi5 (#301) — alerted only once the off-node rule is live (see "Backup alerting (#92)") |
 | Update Python packages | Monthly | `pip install --upgrade ansible ansible-lint` |
 | Review k3s security advisories | Monthly | Check [k3s releases](https://github.com/k3s-io/k3s/releases) |
 | Check Ansible collection versions | Monthly | `ansible-galaxy collection list` vs Galaxy API — see CONTRIBUTING.md "Ansible Collection Updates (Manual)" |
@@ -3712,14 +5841,13 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/hardening.conf"
 | Playbook | Purpose | Runtime | Idempotent |
 |----------|---------|---------|------------|
 | `00_bootstrap.yml` | Initial node setup (Python, ansible user, SSH key) | 2-5 min | Yes (after first run) |
-| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) | 3-5 min | Yes |
-| `10_base.yml` | Base packages, hardening, UFW, fail2ban, watchdog, netmon node metrics (`--tags netmon_node`) | 3-5 min | Yes |
+| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) and pod network self-heal (`--tags overlay_check`, #412) | 3-5 min | Yes |
+| `10_base.yml` | Base packages, hardening, UFW, fail2ban, watchdog, netmon node metrics (`--tags netmon_node`); UFW, fail2ban and sshd alone: `--tags hardening` | 3-5 min | Yes |
 | `20_k3s.yml` | k3s installation and configuration | 5-10 min | Yes |
 | `30_longhorn.yml` | Longhorn storage system, default StorageClass, and daily recurring snapshot job | 3-5 min | Yes |
-| `40_platform.yml` | cert-manager, Cloudflare Tunnel, Traefik | 3-5 min | Yes |
+| `40_platform.yml` | cert-manager, Cloudflare Tunnel, Traefik (`--tags cloudflared`: no ingress PUT, restart task or Traefik values, #322) | 3-5 min | Yes |
 | `41_monitoring.yml` | kube-prometheus-stack (long Helm wait) | 10-15 min | Yes |
 | `50_apps_infra.yml` | PostgreSQL 17, InfluxDB 2, Mosquitto 2 | 5-8 min | Yes |
-| `51_homeassistant.yml` | Home Assistant | 3-5 min | Yes |
 | `52_n8n.yml` | n8n deployment | 2-3 min | Yes |
 | `53_litellm.yml` | LiteLLM deployment | 3-5 min | Yes |
 | `54_club_assistant.yml` | Open WebUI (Club Assistant) deployment + DB provisioning | 3–5 min | Yes |

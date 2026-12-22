@@ -1,8 +1,9 @@
 # Target Architecture — Microservices
 
 > Amended 2026-09-01 per ADR 0001 (parent `docs/adr/0001-schedules-ownership-and-data-plane.md`): schedules ownership -> device-service.
-> Amended 2026-09-23 per ADR 0002 (parent `docs/adr/0002-network-telemetry-ownership.md`): data-service = analytical data plane (sensor history + network telemetry), owns Postgres DB `data_service` (schema `netmon`); contract in [`060-network-monitoring.md`](060-network-monitoring.md).
+> Amended 2026-09-23 per ADR 0002 ([`adr/0002-network-telemetry-ownership.md`](adr/0002-network-telemetry-ownership.md)): data-service = analytical data plane (sensor history + network telemetry), owns Postgres DB `data_service` (schema `netmon`); contract in [`060-network-monitoring.md`](060-network-monitoring.md).
 > Amended 2026-09-28 per ADR 0003 ([`adr/0003-mcp-hub-authorization.md`](adr/0003-mcp-hub-authorization.md)): new service mcp-hub (read-only mail/calendar MCP endpoint, resource server for auth-service tokens); contract in [`080-mcp-hub.md`](080-mcp-hub.md).
+> Amended 2026-11-08 per the ADR 0002 amendment (homelab#349, WA-0): data-service also owns schema `webanalytics` in `data_service` (browser push write path, scopes `analytics:write` and `analytics:read`); contract in [`100-web-analytics.md`](100-web-analytics.md).
 
 This document describes the target architecture for the Terrarium IoT application after the migration from the legacy monolith.
 
@@ -29,7 +30,7 @@ Internet
 +--------+----------+
          |
 +--------+-------------------------------------------+
-| K3s Cluster (raspi5 + raspi4)  namespace: apps     |
+| K3s Cluster (raspi5 + mba1/mba2) namespace: apps   |
 |                                                    |
 |  +-------------+  +---------------+  +----------+  |
 |  | auth-service|  | device-service|  |  data-   |  |
@@ -104,7 +105,7 @@ Internet
 - Scheduled MQTT commands (light, nightlight, rain automation)
 - WebSocket broadcast (STOMP, live device state to frontend)
 - Device control REST endpoint (manual toggle -> MQTT publish)
-- Schedules REST CRUD (planned: device-service#41)
+- Schedules REST CRUD (device-service#41)
 
 **Does NOT:**
 - Handle user authentication or user CRUD
@@ -114,15 +115,16 @@ Internet
 **InfluxDB:** Write-only (sensor measurements)
 **MQTT:** Full client (subscribe + publish)
 
-**Key design decision:** This is a long-running, stateful service. It maintains persistent MQTT connections and in-process scheduled tasks. Restarting this service briefly disconnects from MQTT but reconnects automatically. The scheduling engine reconciles from its own `schedules` table on a periodic fixed delay (`app.scheduler.poll-interval`, shipped at 60s); once the CRUD API lands (device-service#41), CRUD writes will re-register the affected task directly in-process — no cross-service polling or HTTP notification needed now that device-service owns both the table and the REST API. The periodic reconciliation stays in place as a fallback safety net for out-of-band DB edits, not as the primary change-propagation path.
+**Key design decision:** This is a long-running, stateful service. It maintains persistent MQTT connections and in-process scheduled tasks. Restarting this service briefly disconnects from MQTT but reconnects automatically. The scheduling engine reconciles from its own `schedules` table on a periodic fixed delay (`app.scheduler.poll-interval`, shipped at 60s); since the CRUD API landed (device-service#41), CRUD writes re-register the affected task directly in-process — no cross-service polling or HTTP notification needed now that device-service owns both the table and the REST API. The periodic reconciliation stays in place as a fallback safety net for out-of-band DB edits, not as the primary change-propagation path.
 
 ### data-service
 
-**Domain:** Analytical data plane (amended 2026-09-23, ADR 0002): historical sensor data retrieval and network telemetry (Epic `homelab#114`, contract [`060-network-monitoring.md`](060-network-monitoring.md)).
+**Domain:** Analytical data plane (amended 2026-09-23, ADR 0002): historical sensor data retrieval and network telemetry (Epic `homelab#114`, contract [`060-network-monitoring.md`](060-network-monitoring.md)) and web analytics (Epic `homelab#348`, contract [`100-web-analytics.md`](100-web-analytics.md), amended 2026-11-08).
 
 **Responsibilities:**
 - InfluxDB queries (historical temperature, humidity, device status)
 - Network telemetry: scheduled, idempotent collectors (Cloudflare GraphQL, blocklists, Prometheus snapshots, auth-service login events), retention, and the read API `/api/netmon/*` (ADR 0002)
+- Web analytics: write path `POST /api/webanalytics/events` (browser events pushed by furchert-ch, the recorded exception to ADR 0002 decision 3), nightly rollup, retention and the read API `/api/webanalytics/*` (schema `webanalytics`)
 - JWT validation for all endpoints
 
 **Does NOT:**
@@ -130,7 +132,7 @@ Internet
 - Write to InfluxDB (current; see target picture)
 - Manage users or issue tokens
 
-**Database:** PostgreSQL — `data_service` (schema `netmon`, role `data_service`; created by `infra/playbooks/59_app_services.yml`, migrated by data-service's Flyway). Amended 2026-09-23 (ADR 0002); previously "none". It does not join `homelabdb`.
+**Database:** PostgreSQL — `data_service` (schemas `netmon` and `webanalytics` (amended 2026-11-08, ADR 0002 amendment), role `data_service`; created by `infra/playbooks/59_app_services.yml`, migrated by data-service's Flyway). Amended 2026-09-23 (ADR 0002); previously "none". It does not join `homelabdb`.
 **InfluxDB:** Read-only (queries)
 **Egress:** `api.cloudflare.com:443`, `www.spamhaus.org:443`, `raw.githubusercontent.com:443`, `api.abuseipdb.com:443`; cluster-internal auth-service, Prometheus and PostgreSQL (060 §10). No public tunnel route.
 
@@ -188,6 +190,8 @@ Internet
 ---
 
 ## Authentication Flow
+
+> **Access-token contract:** which client may use which service is decided by auth-service when it issues a token (`aud`), and each service checks its own name: [`054-access-token-audiences.md`](054-access-token-audiences.md) (`homelab-auth-service#101`). The flow below is the original sketch from before Spring Authorization Server and is kept for history.
 
 ```
 1. User submits credentials
@@ -327,14 +331,18 @@ CREATE TABLE devices (
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| GET | `/devices` | JWT | List all devices with current state |
-| GET | `/devices/{id}` | JWT | Single device state |
-| POST | `/devices/{id}/control` | JWT | Send control command (-> MQTT publish) |
-| WS | `/ws` | JWT on STOMP `CONNECT` | STOMP WebSocket: the upgrade is open, the `CONNECT` frame must carry `Authorization: Bearer <access token>`; browser origins limited to `https://furchert.ch`; clients may only subscribe to destinations under `/topic/terrarium/` (broadcasts go to `/topic/terrarium/{deviceName}`) and may `SEND` only to `/app/**` (no handlers exist today); with auth on, `SUBSCRIBE` and `SEND` also require a session that passed `CONNECT`; the token is checked only at `CONNECT` (device-service#84, live since 2026-10-28 via device-service#105) |
-| GET | `/schedules` | JWT | List all schedules (planned: device-service#41) |
-| POST | `/schedules` | ADMIN | Create schedule (planned: device-service#41) |
-| PUT | `/schedules/{id}` | ADMIN | Update schedule (planned: device-service#41) |
-| DELETE | `/schedules/{id}` | ADMIN | Delete schedule (planned: device-service#41) |
+| GET | `/devices` | ADMIN | List all devices with current state (ADMIN since device-service#124) |
+| GET | `/devices/{id}` | ADMIN | Single device state |
+| POST | `/devices/{id}/control` | ADMIN | Send control command (-> MQTT publish); every request under `/devices/**` and `/schedules/**` needs role ADMIN (writes since device-service#115, reads since #124) |
+| POST | `/devices` | ADMIN | Register a device and provision its auth-service `client_credentials` client (device-service#62) |
+| DELETE | `/devices/{name}` | ADMIN | Delete a device and revoke its client (device-service#62) |
+| WS | `/ws` | ADMIN on STOMP `CONNECT` | STOMP WebSocket: the upgrade is open, the `CONNECT` frame must carry `Authorization: Bearer <access token>` with role ADMIN (device-service#124); browser origins limited to `https://furchert.ch`; clients may only subscribe to destinations under `/topic/terrarium/` (broadcasts go to `/topic/terrarium/{deviceName}`) and may `SEND` only to `/app/**` (no handlers exist today); with auth on, `SUBSCRIBE` and `SEND` also require a session that passed `CONNECT`; the token is checked only at `CONNECT` (device-service#84, live since 2026-10-28 via device-service#105) |
+| GET | `/schedules[?device=]`, `/schedules/{id}` | ADMIN | List / read schedules (device-service#41; ADMIN since #124) |
+| POST | `/schedules` | ADMIN | Create schedule (device-service#41) |
+| PUT | `/schedules/{id}` | ADMIN | Replace schedule (device-service#41) |
+| DELETE | `/schedules/{id}` | ADMIN | Delete schedule (device-service#41) |
+
+device-service validates `iss` and rejects ID tokens (`azp`) since device-service#115, and accepts only `aud` = `furchert-ch` since device-service#124 (`spring.security.oauth2.resourceserver.jwt.audiences`; auth-service sets `aud` to the client id, so this is an interim client check until auth-service#101 issues resource audiences). Tokens of any other client get 401, including device `client_credentials` tokens: devices use MQTT only and never call the REST API or `/ws`. Fleet-wide, no resource server accepts an ID token as a bearer token: [`fleet-invariants.md`](fleet-invariants.md) INV-LOGOUT-1. At the edge, the tunnel answers 404 for `/devices*` and `/schedules*` on `device.furchert.ch` (homelab#121); furchert-ch calls the API in-cluster. Request and response bodies of `/devices` and `/schedules`: device-service `README.md` ("API Reference"); ADMIN means the `role` claim of a signed-in user's access token, so a proxy forwards the user's token.
 
 ### data-service (:8082)
 
@@ -343,6 +351,9 @@ CREATE TABLE devices (
 | GET | `/data/measurements` | JWT | Historical sensor data (params: device, period) |
 | GET | `/data/devices/{id}/status` | JWT | Device online/offline history |
 | GET | `/api/netmon/*` | JWT with `SCOPE_netmon:read` **and** `sub` in `netmon.api.allowed-clients` (default `furchert-ch`); `ROLE_ADMIN` is not accepted in v1 (060 §7.5) | Network telemetry read API — amended 2026-09-23 (ADR 0002); endpoint list in [`060-network-monitoring.md`](060-network-monitoring.md) §7.2 |
+| POST | `/api/webanalytics/events` | JWT with `SCOPE_analytics:write` **and** `sub` in `webanalytics.api.write-clients` (default `furchert-ch`); `ROLE_ADMIN` is not accepted (100 §6.1) | Browser event ingest, push write path — amended 2026-11-08 (ADR 0002 amendment); contract in [`100-web-analytics.md`](100-web-analytics.md) §6 |
+| DELETE | `/api/webanalytics/visitors/{visitorId}` | same as the POST row | Visitor erasure with tombstone [WA-5] (100 §6.5) |
+| GET | `/api/webanalytics/*` | JWT with `SCOPE_analytics:read` **and** `sub` in `webanalytics.api.read-clients` (default `furchert-ch`); GET only (100 §8.1) | Web analytics read API; endpoint list in [`100-web-analytics.md`](100-web-analytics.md) §8.2 |
 
 ---
 
@@ -365,7 +376,7 @@ cd terrarium-auth-service
 
 ### Production (K3s on Raspberry Pi)
 
-- **Cluster:** K3s (raspi5 as control-plane, raspi4 as worker) — **already running**
+- **Cluster:** K3s (raspi5 as control-plane, mba1 and mba2 as workers; raspi4 left on 2026-12-12) — **already running**
 - **Namespace:** `apps`
 - **Ingress:** Cloudflare Tunnel (TLS at edge, no K8s Ingress resources)
 - **Storage:** Longhorn (RF=2) for PostgreSQL and InfluxDB PVCs; daily local Longhorn snapshots + manual app-data dumps to the operator's Mac (`DEPLOYMENT.md` "App-data backups to the operator's Mac", #64)
@@ -388,7 +399,7 @@ cd terrarium-auth-service
 | mcp-hub | 128-320Mi | 50-1000m | Own repo (080 §9.6) |
 | **Total** | **~838-1340Mi** | **~310-2250m** | |
 
-Fits comfortably on raspi5 (8GB) + raspi4 (4GB) with K3s overhead (~500Mi).
+Fits comfortably on raspi5 (8GB) + mba1/mba2 (8GB each) with K3s overhead (~500Mi).
 
 ---
 
@@ -406,7 +417,7 @@ Fits comfortably on raspi5 (8GB) + raspi4 (4GB) with K3s overhead (~500Mi).
 | InfluxDB writer | Telegraf (separate container) | device-service (direct, Telegraf removed) |
 | Scheduled tasks | schedules.json (static) | PostgreSQL table (runtime editable via REST) |
 | Database | MariaDB | PostgreSQL 17 |
-| Request logging | DB-backed (every request) | Application logs to stdout (collected by cluster) |
+| Request logging | DB-backed (every request) | Application logs to stdout (`kubectl logs`; no log collection pipeline yet) |
 | Repo structure | Monorepo | Multi-repo (one per service) |
 | Deployment | Docker Compose (7 containers) | K3s on Raspberry Pi (pods in apps namespace) |
 | TLS | Nginx + Certbot | Cloudflare Tunnel (TLS at edge) |
@@ -418,6 +429,6 @@ Fits comfortably on raspi5 (8GB) + raspi4 (4GB) with K3s overhead (~500Mi).
 
 1. **Refresh token strategy:** DB-backed (revocable) vs. signed JWT (stateless). Recommend DB-backed for revocability.
 2. **Schedule change notification (resolved 2026-09-01, ADR 0001):** No longer an open decision — device-service is both schedule owner and executor, so CRUD writes (device-service#41) re-register the affected task directly in-process. The shipped 60s periodic reconciliation (`SchedulerService`, `app.scheduler.poll-interval`) remains only as a fallback safety net for out-of-band DB edits, not as the primary change-propagation mechanism.
-3. **WebSocket authentication (resolved 2026-10-28, device-service#84; live since 2026-10-28, device-service#105):** JWT required. The `/ws` upgrade stays open because browsers cannot send an `Authorization` header on it; the STOMP `CONNECT` frame must carry `Authorization: Bearer <access token>`, validated by the same resource-server decoder as the REST API (issuer/audience checks follow with device-service#81). Browser origins are limited to `app.websocket.allowed-origins` (env `APP_WEBSOCKET_ALLOWED_ORIGINS`, default `https://furchert.ch`), `SUBSCRIBE` to `/topic/terrarium/**`, and client `SEND` only to `/app/**` (no handlers exist today). With auth on, `SUBSCRIBE` and `SEND` also require an authenticated session, i.e. a successful `CONNECT`. Clients may not send server-side frames (`MESSAGE`, `RECEIPT`, `ERROR`, `CONNECTED`); these are rejected regardless of the auth switch. Residual risk (accepted): the JWT is validated only at `CONNECT`, so an open session keeps receiving broadcasts after the token's `exp` until it disconnects; the stream is read-only and clients cannot publish (see the device-service README, § WebSocket). Kill switch `APP_WEBSOCKET_REQUIRE_AUTH=false`, set via a PR to `k8s/deployment.yaml` because Flux reverts `kubectl set env`. The security audit (2026-09-24) found `/ws` internet-reachable via `device.furchert.ch` with no authentication, which outweighs the earlier "read-only, so unauthenticated is acceptable" argument.
+3. **WebSocket authentication (resolved 2026-10-28, device-service#84; live since 2026-10-28, device-service#105):** JWT required. The `/ws` upgrade stays open because browsers cannot send an `Authorization` header on it; the STOMP `CONNECT` frame must carry `Authorization: Bearer <access token>`, validated by the same resource-server decoder as the REST API (issuer check and ID-token rejection since device-service#115, audience `furchert-ch` since device-service#124; `typ` follows auth-service#101), and since device-service#124 `CONNECT` requires role ADMIN (rejected with the generic `Forbidden`). The kill switch `APP_WEBSOCKET_REQUIRE_AUTH=false` below also skips that role check, and a role change is not re-evaluated on an open session (the token is checked only at `CONNECT`). Browser origins are limited to `app.websocket.allowed-origins` (env `APP_WEBSOCKET_ALLOWED_ORIGINS`, default `https://furchert.ch`), `SUBSCRIBE` to `/topic/terrarium/**`, and client `SEND` only to `/app/**` (no handlers exist today). With auth on, `SUBSCRIBE` and `SEND` also require an authenticated session, i.e. a successful `CONNECT`. Clients may not send server-side frames (`MESSAGE`, `RECEIPT`, `ERROR`, `CONNECTED`); these are rejected regardless of the auth switch. Residual risk (accepted): the JWT is validated only at `CONNECT`, so an open session keeps receiving broadcasts after the token's `exp` until it disconnects; the stream is read-only and clients cannot publish (see the device-service README, § WebSocket). Kill switch `APP_WEBSOCKET_REQUIRE_AUTH=false`, set via a PR to `k8s/deployment.yaml` because Flux reverts `kubectl set env`. The security audit (2026-09-24) found `/ws` internet-reachable via `device.furchert.ch` with no authentication, which outweighs the earlier "read-only, so unauthenticated is acceptable" argument.
 4. **MQTT topic redesign:** Current topics follow `terra{n}/{sensor}/data` pattern. May be simplified or restructured during M2.
 5. **CI/CD pipeline:** GitHub Actions for building multi-arch images per service repo.

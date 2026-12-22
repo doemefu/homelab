@@ -12,10 +12,8 @@ all:
           ansible_host: 192.168.1.XXX   # Raspberry Pi 5 — Control-Plane
     k3s_agent:
       hosts:
-        pi4:
-          ansible_host: 192.168.1.XXX   # Raspberry Pi 4 — Worker
         mba1:
-          ansible_host: 192.168.1.XXX   # MacBook Air 2020 — Worker + HA host
+          ansible_host: 192.168.1.XXX   # MacBook Air 2020 — Worker
         mba2:
           ansible_host: 192.168.1.XXX   # MacBook Air 2019 — Worker
     mac:
