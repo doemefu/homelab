@@ -126,6 +126,8 @@ config:
 
   # Lines with client addresses, user names or request content are dropped before they leave the node.
   # The tag is `kube.` plus the file path with dots, so Match selects a container by `_<namespace>_<container>-`.
+  # PostgreSQL is the other way round, only known line starts pass: statement, detail and context lines can hold data,
+  # and the later part of a record that Fluent Bit cuts at 2 MB no longer has the keyword to drop it by.
   filters: |
     [FILTER]
         Name grep
@@ -140,8 +142,7 @@ config:
     [FILTER]
         Name grep
         Match *_apps_postgresql-*
-        Exclude log (STATEMENT|DETAIL|CONTEXT|QUERY):
-        Exclude log ^\t
+        Regex log ^\d{4}-\d\d-\d\d \S+ \S+ \[\d+\] (LOG|WARNING|ERROR|FATAL|PANIC|HINT):
 
     [FILTER]
         Name grep

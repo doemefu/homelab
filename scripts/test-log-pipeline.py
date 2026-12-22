@@ -179,7 +179,7 @@ def test(work):
     )
 
     deadline = time.time() + 240
-    while time.time() < deadline and len(query()) < len(expected):
+    while time.time() < deadline and not expected <= {as_record(row, start) for row in query()}:
         time.sleep(3)
     time.sleep(15)  # anything that should have been dropped gets the chance to show up
     rows = query()

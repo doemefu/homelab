@@ -1944,9 +1944,15 @@ Without Grafana: `kubectl -n monitoring port-forward pod/victoria-logs-0 9428:94
 - **In `apps` only the containers named in the `Path` list** of `cluster/values/fluent-bit.yaml`. A new app is not
   collected until someone adds it.
 - **Left out on purpose:** LiteLLM (may contain request content), Open WebUI and mosquitto (client addresses; phase 2).
-  mcp-hub, club-mcp and n8n are not in the list until their log content has been reviewed and the owner agrees.
-- **Dropped lines:** Grafana lines with `remote_addr=` or `uname=`, cloudflared lines whose URL has a query string,
-  PostgreSQL statement, detail and context lines, and device-service control payloads.
+- **Left out for now:**
+  - club-mcp: reviewed, ready to be added (`/var/log/containers/*_apps_club-mcp-*.log`).
+  - mcp-hub: its request lines carry `sub`, `client_id` and `jti`. Remove these fields first, in the app or with a
+    filter, then add it.
+  - n8n: not planned. Its log is free text and can quote workflow content.
+- **Dropped lines:** Grafana lines with `remote_addr=` or `uname=`, cloudflared lines whose URL has a query string, and
+  device-service control payloads. From PostgreSQL only lines that start with a timestamp and `LOG`, `WARNING`, `ERROR`,
+  `FATAL`, `PANIC` or `HINT` are kept, so statement, detail and context lines are dropped. A change of
+  `log_line_prefix` needs a matching change of that rule, otherwise nothing from PostgreSQL arrives.
 
 **Before adding a container,** check that its log has no client addresses, user names, tokens or request content, at the
 log level in use. Add it to `Path`, add drop rules if needed, and extend the cases in `scripts/test-log-pipeline.py`
@@ -1962,6 +1968,14 @@ volume (see "Removal").
 | Disk use | 3 GiB | The oldest days are dropped, but at least the last two are always kept |
 | Free space | 512 MiB | The store stops accepting logs; `LogStoreReadOnly` fires |
 | Buffer per node | 100 MB on disk (`/var/lib/homelab-fluent-bit`), about 32 MB in memory | The oldest records are dropped; `LogRecordsDropped` fires |
+
+The buffer files are used in normal operation too: every chunk is written to a file and deleted after delivery. During an
+outage the 100 MB last for about half a day to a day on the busiest node (estimate), because each file takes at least
+4 KiB. The folder is not in the restic backup on raspi5, which saves only the paths in `storage_backup_paths`
+(`infra/inventory/group_vars/k3s_server.yml`); do not add it there, or logs would be kept for longer than 14 days.
+
+The store also skips single records of 256 KiB or more. `LogRecordsDropped` does not see these; the store counts them in
+`vl_too_long_lines_skipped_total`.
 
 The volume has two replicas, on mba1 and mba2 only. While one of them is down the volume stays degraded, because
 raspi5's SD card is never used. The pod runs on either Mac.
