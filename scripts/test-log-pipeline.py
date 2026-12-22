@@ -11,6 +11,7 @@ feeds made-up container logs and compares what the store returns:
   are dropped;
 - namespace, pod, container, node, stream and time are set, and a line that
   containerd split is joined again;
+- no part of a very long line gets past a drop rule;
 - records read while the store is down are delivered once it is up.
 
 Runs in CI (job "Test Log Pipeline"). Needs docker, helm 3, sudo (the log files
@@ -36,6 +37,7 @@ PLAYBOOK = ROOT / "infra/playbooks/42_logging.yml"
 VALUES = {"victoria-logs": "victoria-logs-single.yaml", "fluent-bit": "fluent-bit.yaml"}
 NETWORK = "log-pipeline-test"
 STORE = "http://127.0.0.1:9428"
+PG = "2026-01-01 00:00:00.000 UTC [42] "  # PostgreSQL log_line_prefix
 
 # (namespace, container, stream, line, expected in the store)
 LINES = [
@@ -43,10 +45,11 @@ LINES = [
     ("apps", "furchert-ch", "stderr", "furchert-ch warning", True),
     ("apps", "device-service", "stdout", "Connected to MQTT broker", True),
     ("apps", "device-service", "stdout", "Control command: topic='t' payload='p'", False),
-    ("apps", "postgresql", "stderr", "LOG:  checkpoint complete", True),
-    ("apps", "postgresql", "stderr", "ERROR:  relation does not exist", True),
-    ("apps", "postgresql", "stderr", "STATEMENT:  SELECT 'content'", False),
+    ("apps", "postgresql", "stderr", PG + "LOG:  checkpoint complete", True),
+    ("apps", "postgresql", "stderr", PG + "ERROR:  relation does not exist", True),
+    ("apps", "postgresql", "stderr", PG + "STATEMENT:  SELECT 'content'", False),
     ("apps", "postgresql", "stderr", "\tFROM continuation", False),
+    ("apps", "postgresql", "stderr", "a line without a known start", False),
     ("apps", "litellm", "stdout", "litellm line", False),
     ("apps", "open-webui", "stdout", "open-webui line", False),
     ("apps", "mosquitto", "stdout", "mosquitto line", False),
@@ -63,7 +66,13 @@ LINES = [
     ("kube-system", "coredns", "stdout", "[INFO] plugin/reload", True),
     ("other", "thing", "stdout", "a namespace that is not listed", False),
 ]
-SPLIT = ("longhorn-system", "longhorn-manager", "stdout", ("first half, ", "second half"))
+# Lines that containerd split into parts: (namespace, container, stream, parts, expected in the store)
+SPLIT = [
+    ("longhorn-system", "longhorn-manager", "stdout", ["first half, ", "second half"], True),
+    # Fluent Bit cuts a joined record at 2 MiB. The rest, here about 50 KB, becomes a record of its own without the
+    # keyword, small enough for the store to accept it.
+    ("apps", "postgresql", "stderr", [PG + "STATEMENT:  SELECT "] + ["x" * 16000] * 134, False),
+]
 
 
 def run(*command, **options):
@@ -95,7 +104,7 @@ def write_logs(directory):
     start = datetime.now(timezone.utc) - timedelta(minutes=5)
     files, expected = {}, set()
     entries = [(ns, c, stream, [line], keep) for ns, c, stream, line, keep in LINES]
-    entries.append((*SPLIT[:3], list(SPLIT[3]), True))
+    entries.extend(SPLIT)
     for number, (namespace, container, stream, parts, keep) in enumerate(entries):
         for index, part in enumerate(parts):
             stamp = start + timedelta(seconds=number, microseconds=index + 1)
@@ -176,9 +185,9 @@ def test(work):
     rows = query()
     actual = sorted((as_record(row, start) for row in rows), key=str)
     for record in sorted(expected - set(actual), key=str):
-        print(f"missing:    {record}")
+        print(f"missing:    {str(record)[:300]}")
     for record in sorted(set(actual) - expected, key=str):
-        print(f"unexpected: {record}")
+        print(f"unexpected: {str(record)[:300]}")
     if len(actual) != len(set(actual)):
         print("duplicate records in the store")
     fields = {key for row in rows for key in row}
