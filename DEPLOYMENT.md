@@ -2447,10 +2447,48 @@ LITELLM_BASE_URL=http://localhost:4000 LITELLM_MASTER_KEY=sk-... ./scripts/smoke
 
 #### Upgrade
 
-1. Update image tag in `cluster/apps/litellm/deployment.yaml` to new pinned version
-2. Check [LiteLLM release notes](https://github.com/BerriAI/litellm/releases) — avoid known malicious versions (e.g., 1.82.7, 1.82.8) — and that the `GENERIC_ROLE_MAPPINGS_*` env names still exist (see "SSO roles")
-3. Re-run: `ansible-playbook infra/playbooks/53_litellm.yml`
-4. Confirm: `kubectl rollout status deployment/litellm -n apps`
+Pull request:
+
+1. Read the [release notes](https://github.com/BerriAI/litellm/releases) and the
+   [security advisories](https://github.com/BerriAI/litellm/security/advisories) for every version in
+   between. Never use 1.82.7, 1.82.8 or 1.107.0 (malicious releases).
+2. Check that the `GENERIC_ROLE_MAPPINGS_*` env names still exist in the new tag (see "SSO roles").
+3. Resolve the multi-arch index digest and verify its signature. Releases since 2026-11-15 are signed
+   keyless by the vendor's release workflow:
+
+   ```bash
+   cosign verify \
+     --certificate-identity https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     ghcr.io/berriai/litellm-non_root@sha256:<index digest>
+   ```
+
+4. Update the `image:` line in `cluster/apps/litellm/deployment.yaml` and the comment above it.
+
+Rollout (owner):
+
+1. Save the pod logs if they are still needed: the rollout replaces the pod.
+2. Back up the `litellm` database ("Backup & rollback for image updates" → "LiteLLM (Postgres `litellm`
+   database)"). The virtual keys, budgets and spend live only there, and migrations are forward-only.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`, then `kubectl -n apps rollout status deploy/litellm`.
+   Since v1.108 a failed migration ends the container with `Database migration cannot proceed` or
+   `Database setup failed` in its log; the old pod keeps serving, and the playbook's wait times out.
+4. Run the smoke test ("Verify" above) and one chat in Open WebUI.
+
+Rollback: never start an older image on the migrated database.
+
+1. Revert the version change on `main`, update the checkout and check that the `image:` line names the old
+   version.
+2. Restore the backup ("Restore paths" → LiteLLM in the same runbook), but leave out the last command, the
+   scale to 1: the Deployment still has the new image, which would migrate the restored database again.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`: it sets the old image and `replicas: 1` together, so
+   the old version is the first to start on the restored database.
+
+Coming from v1.102: an exhausted budget now answers HTTP 422 instead of 429. Clients that relied on 429
+need `litellm_settings.budget_exceeded_status_code: 429` in the config.
+
+The `litellm-non_root` image ends with the 1.110 line. Later versions ship as `berriai/litellm` with
+another uid (65532) and entrypoint: change the image name, `runAsUser` and `runAsGroup` together.
 
 > **Rollout wait:** the playbook's rollout-wait task ("LiteLLM Rollout warten") uses the
 > `kubectl rollout status` conditions (#58) except its progress-deadline check: new spec observed,
@@ -4494,6 +4532,7 @@ If no reconnect shows up within about 2 minutes, force it: `kubectl -n apps dele
   kubectl -n apps exec -it postgresql-0 -c postgresql -- psql -U postgres -c "CREATE DATABASE litellm OWNER litellm;"
   kubectl -n apps cp ~/homelab-backups/<date>/litellm.dump postgresql-0:/tmp/litellm.dump -c postgresql
   kubectl -n apps exec postgresql-0 -c postgresql -- pg_restore -U postgres -d litellm --no-owner --role=litellm /tmp/litellm.dump
+  # Version rollback: leave this line out (see "LiteLLM" -> "Upgrade" -> Rollback)
   kubectl -n apps scale deploy/litellm --replicas=1
   ```
   A database recreated with `CREATE DATABASE`, or restored from a `pg_dumpall` taken before #163, gets the
