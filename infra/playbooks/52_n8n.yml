@@ -80,3 +80,26 @@
         kubeconfig: "{{ kubeconfig }}"
         src: "{{ playbook_dir }}/../../cluster/apps/n8n/service.yaml"
       delegate_to: localhost
+
+    # Same conditions as in 53_litellm.yml (#58): a bad image or a failed start fails the run instead of
+    # staying unnoticed. 90 x 10 s covers the image pull plus the startupProbe budget (about 10 min).
+    - name: N8n Rollout warten (bis zu 900s)
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        kind: Deployment
+        name: n8n
+        namespace: "{{ apps_namespace }}"
+      register: n8n_deploy_info
+      until: >
+        n8n_deploy_info.resources | length > 0 and
+        (n8n_deploy_info.resources[0].status.observedGeneration | default(0)) >=
+        n8n_deploy_info.resources[0].metadata.generation and
+        (n8n_deploy_info.resources[0].status.updatedReplicas | default(0)) >=
+        n8n_deploy_info.resources[0].spec.replicas and
+        (n8n_deploy_info.resources[0].status.replicas | default(0)) <=
+        (n8n_deploy_info.resources[0].status.updatedReplicas | default(0)) and
+        (n8n_deploy_info.resources[0].status.availableReplicas | default(0)) >=
+        (n8n_deploy_info.resources[0].status.updatedReplicas | default(0))
+      retries: 90
+      delay: 10
+      delegate_to: localhost

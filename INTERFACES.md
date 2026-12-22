@@ -112,7 +112,7 @@ All services are discoverable via Kubernetes internal DNS.
 | Mosquitto 2 | `mosquitto.apps.svc.cluster.local` | 1883 | - | Broker user + password, per-user topic ACL (homelab#122 phase 1; spec `docs/053-mqtt-device-authentication.md`) | ClusterIP only, in-cluster clients only (homelab#122 phase 0); no LAN exposure |
 | mosquitto-metrics | `mosquitto-metrics.apps.svc.cluster.local` | - | 9234 | - | Prometheus exporter for Mosquitto |
 | LiteLLM | `litellm.apps.svc.cluster.local` | 4000 | - | Bearer `LITELLM_MASTER_KEY` | OpenAI-compatible AI gateway |
-| n8n | `n8n.apps.svc.cluster.local` | 80 | - | OIDC via auth-service | Workflow automation platform (container: 5678) |
+| n8n | `n8n.apps.svc.cluster.local` | 80 | - | Local n8n account (no SSO in the community edition, #383) | Workflow automation platform (container: 5678) |
 
 ### Flux-Managed Services (`apps` namespace)
 
@@ -185,7 +185,7 @@ All services are discoverable via Kubernetes internal DNS.
 **Internal only** (#306): the tunnel answers `404` for the admin API `/api/v1/*`, the Swagger UI and the OpenAPI documents on `auth.furchert.ch`. Callers use the internal URL (furchert-ch `/dashboard/auth`, data-service login-event pull) or a `kubectl port-forward` (DEPLOYMENT.md "Internal-only paths on public hosts").
 
 **Registered OIDC Clients** (from `59_app_services.yml`):
-- `n8n` — for n8n SSO
+- `n8n` — not used: n8n has no SSO (#383)
 - `litellm` — for LiteLLM UI SSO
 - `grafana` — for Grafana SSO
 - `device-service` — for device-service authentication
@@ -342,7 +342,6 @@ From `59_app_services.yml` (app secrets):
 From `50_apps_infra.yml` (shared infrastructure):
 - `postgresql_password`
 - `influxdb_admin_password`, `influxdb_admin_token`
-- `sentry_dsn`
 
 From `41_monitoring.yml` (observability):
 - `grafana_admin_password`
@@ -519,6 +518,7 @@ as a normal node-exporter series.
 | `homelab-backup.sh` on raspi5 (`infra/roles/storage`) | `homelab-backup.prom` | `homelab_backup_exit_code`, `homelab_backup_duration_seconds`, `homelab_backup_last_success_timestamp_seconds`, `homelab_backup_integrity_check_failed` (1 = a nightly `restic check` failed and was not cleared, #301) |
 | `homelab-backup-mark` on raspi5 (`infra/roles/storage`), called over SSH by `scripts/backup-app-data.sh` and `scripts/copy-restic-repo.sh` | `homelab-backup-offnode.prom` | `homelab_backup_offnode_last_success_timestamp_seconds{kind="app-data"\|"restic-copy"}` (node clock, 0 = never, #301) |
 | `homelab-netmon-collect` on every node (`infra/roles/netmon_node`) | `homelab_netmon.prom` | see "Node textfile metrics (NM-3)" below |
+| `homelab-overlay-check` on mba1 and mba2 (`infra/roles/mac_tweaks`) | `homelab_overlay.prom` | label `node`: `homelab_overlay_up` (0 = no pod network, `NodeOverlayDown`), `homelab_overlay_heal_restarts_total` (since boot, `NodeOverlayHealed`), `homelab_overlay_heal_exhausted` (1 = down and the daily restart limit is reached), `homelab_overlay_last_run_timestamp_seconds` (`NodeOverlayCheckStale`) (#412) |
 
 Write the file atomically (temp file in the same directory, then `mv`); a partially written file
 makes node-exporter discard the whole directory and set `node_textfile_scrape_error=1`.

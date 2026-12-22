@@ -1,0 +1,85 @@
+---
+# Pod network check and self-heal for flannel's VXLAN device (homelab#412).
+# Must stay independent of the other tasks of this role: it is also rolled out alone.
+
+# Same path and attributes as in the storage and netmon_node roles.
+- name: Overlay check — create the node-exporter textfile collector directory
+  ansible.builtin.file:
+    path: "{{ mac_tweaks_overlay_textfile_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: mac_tweaks_overlay_check_enabled
+
+- name: Overlay check — install the script
+  ansible.builtin.copy:
+    src: homelab-overlay-check.py
+    dest: "{{ mac_tweaks_overlay_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: mac_tweaks_overlay_check_enabled
+
+- name: Overlay check — install the systemd service unit
+  ansible.builtin.template:
+    src: homelab-overlay-check.service.j2
+    dest: /etc/systemd/system/homelab-overlay-check.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: mac_tweaks_overlay_check_enabled
+  notify: Reload systemd (mac_tweaks)
+
+- name: Overlay check — install the systemd timer unit
+  ansible.builtin.template:
+    src: homelab-overlay-check.timer.j2
+    dest: /etc/systemd/system/homelab-overlay-check.timer
+    owner: root
+    group: root
+    mode: "0644"
+  when: mac_tweaks_overlay_check_enabled
+  notify:
+    - Reload systemd (mac_tweaks)
+    - Restart homelab-overlay-check.timer
+
+- name: Overlay check — flush handlers so the timer unit is loaded before it is started
+  ansible.builtin.meta: flush_handlers
+
+- name: Overlay check — enable and start the timer
+  ansible.builtin.systemd:
+    name: homelab-overlay-check.timer
+    state: started
+    enabled: true
+  when: mac_tweaks_overlay_check_enabled
+  ignore_errors: "{{ ansible_check_mode }}"
+
+# The systemd module fails on a unit that does not exist, so a second run with the check
+# disabled must not try to stop the timer again.
+- name: Overlay check — look for an installed timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/homelab-overlay-check.timer
+  register: mac_tweaks_overlay_timer_unit
+  when: not mac_tweaks_overlay_check_enabled
+
+- name: Overlay check — stop and disable the timer
+  ansible.builtin.systemd:
+    name: homelab-overlay-check.timer
+    state: stopped
+    enabled: false
+  when:
+    - not mac_tweaks_overlay_check_enabled
+    - mac_tweaks_overlay_timer_unit.stat.exists
+
+# The metrics file must go too: a leftover would fire NodeOverlayCheckStale forever.
+- name: Overlay check — remove the units, the script and the metrics file
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/homelab-overlay-check.timer
+    - /etc/systemd/system/homelab-overlay-check.service
+    - "{{ mac_tweaks_overlay_script }}"
+    - "{{ mac_tweaks_overlay_textfile_dir }}/homelab_overlay.prom"
+  when: not mac_tweaks_overlay_check_enabled
+  notify: Reload systemd (mac_tweaks)
