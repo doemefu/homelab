@@ -2473,8 +2473,14 @@ Rollout (owner):
    `Database setup failed` in its log; the old pod keeps serving, and the playbook's wait times out.
 4. Run the smoke test ("Verify" above) and one chat in Open WebUI.
 
-Rollback: restore the backup first, then deploy the old image ("Restore paths" in the same runbook). Never start
-an older image on the migrated database.
+Rollback: never start an older image on the migrated database.
+
+1. Revert the version change on `main`, update the checkout and check that the `image:` line names the old
+   version.
+2. Restore the backup ("Restore paths" → LiteLLM in the same runbook), but leave out the last command, the
+   scale to 1: the Deployment still has the new image, which would migrate the restored database again.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`: it sets the old image and `replicas: 1` together, so
+   the old version is the first to start on the restored database.
 
 Coming from v1.102: an exhausted budget now answers HTTP 422 instead of 429. Clients that relied on 429
 need `litellm_settings.budget_exceeded_status_code: 429` in the config.
@@ -4524,6 +4530,7 @@ If no reconnect shows up within about 2 minutes, force it: `kubectl -n apps dele
   kubectl -n apps exec -it postgresql-0 -c postgresql -- psql -U postgres -c "CREATE DATABASE litellm OWNER litellm;"
   kubectl -n apps cp ~/homelab-backups/<date>/litellm.dump postgresql-0:/tmp/litellm.dump -c postgresql
   kubectl -n apps exec postgresql-0 -c postgresql -- pg_restore -U postgres -d litellm --no-owner --role=litellm /tmp/litellm.dump
+  # Version rollback: leave this line out (see "LiteLLM" -> "Upgrade" -> Rollback)
   kubectl -n apps scale deploy/litellm --replicas=1
   ```
   A database recreated with `CREATE DATABASE`, or restored from a `pg_dumpall` taken before #163, gets the
