@@ -3341,7 +3341,7 @@ kubectl -n apps exec postgresql-0 -c postgresql --request-timeout=10s -- psql -U
 # expect: t|t|f
 ```
 
-**(e2) Registry check BEFORE the restart** (spec 080 §9.6, D66). The hub Deployment uses `Recreate`: a fatal registry error in the new pod would stop `icloud` too. The expected hash is computed from the Secret's own `accounts.json`; only the hash is printed:
+**(e2) Registry check BEFORE the restart** (spec 080 §9.6, D66). The hub Deployment uses `RollingUpdate` with `maxSurge: 0` / `maxUnavailable: 1`, so the old pod is stopped before the new one is ready: a fatal registry error in the new pod would stop `icloud` too. The expected hash is computed from the Secret's own `accounts.json`; only the hash is printed:
 
 ```bash
 S=$(kubectl -n apps get secret mcp-hub-secrets -o jsonpath='{.data.accounts\.json}' --request-timeout=10s | base64 -d | shasum -a 256 | cut -c1-12); echo "expected registry sha: $S"
@@ -3582,7 +3582,7 @@ kubectl -n apps get secret mcp-hub-secrets -o json --request-timeout=10s | jq -r
 # expect additionally: gmail-app-password, gmail-username (the existing keys stay)
 ```
 
-**(e2) Registry check BEFORE the restart** (D66; the Deployment uses `Recreate`, a fatal registry error in the new pod would stop `icloud` and `outlook` too). Run it **directly after (d)**; the expected hash comes from the Secret's own `accounts.json`, only the hash is printed:
+**(e2) Registry check BEFORE the restart** (D66; the Deployment uses `RollingUpdate` with `maxSurge: 0` / `maxUnavailable: 1`, so the old pod is stopped before the new one is ready, and a fatal registry error in the new pod would stop `icloud` and `outlook` too). Run it **directly after (d)**; the expected hash comes from the Secret's own `accounts.json`, only the hash is printed:
 
 ```bash
 S=$(kubectl -n apps get secret mcp-hub-secrets -o jsonpath='{.data.accounts\.json}' --request-timeout=10s | base64 -d | shasum -a 256 | cut -c1-12); echo "expected registry sha: $S"
