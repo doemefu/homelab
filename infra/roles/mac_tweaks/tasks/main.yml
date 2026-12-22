@@ -92,12 +92,22 @@
   when: mac_tweaks_watchdog_enabled
   ignore_errors: "{{ ansible_check_mode }}"
 
+# The systemd module fails on a unit that does not exist (a node that never had the
+# package), so stop the service only when its unit file is there.
+- name: Watchdog — installierte Unit suchen
+  ansible.builtin.stat:
+    path: /lib/systemd/system/watchdog.service
+  register: mac_tweaks_watchdog_unit
+  when: not mac_tweaks_watchdog_enabled
+
 - name: Watchdog — Dienst stoppen und deaktivieren
   ansible.builtin.service:
     name: watchdog
     state: stopped
     enabled: false
-  when: not mac_tweaks_watchdog_enabled
+  when:
+    - not mac_tweaks_watchdog_enabled
+    - mac_tweaks_watchdog_unit.stat.exists
   ignore_errors: "{{ ansible_check_mode }}"
 
 - name: Watchdog — Konfigurationsdatei entfernen
@@ -174,12 +184,22 @@
   when: mac_tweaks_reboot_enabled
   ignore_errors: "{{ ansible_check_mode }}"
 
+# The systemd module fails on a unit that does not exist, so a second run with the reboot
+# disabled must not try to stop the timer again.
+- name: Scheduled reboot — look for an installed timer
+  ansible.builtin.stat:
+    path: /etc/systemd/system/homelab-scheduled-reboot.timer
+  register: mac_tweaks_reboot_timer_unit
+  when: not mac_tweaks_reboot_enabled
+
 - name: Scheduled reboot — stop and disable the timer
   ansible.builtin.service:
     name: homelab-scheduled-reboot.timer
     state: stopped
     enabled: false
-  when: not mac_tweaks_reboot_enabled
+  when:
+    - not mac_tweaks_reboot_enabled
+    - mac_tweaks_reboot_timer_unit.stat.exists
   ignore_errors: "{{ ansible_check_mode }}"
 
 - name: Scheduled reboot — remove the units and the script
@@ -192,3 +212,9 @@
     - "{{ mac_tweaks_reboot_script }}"
   when: not mac_tweaks_reboot_enabled
   notify: Reload systemd (mac_tweaks)
+
+# --- Pod network check and self-heal (homelab#412) ---
+# Own tag, so it can be rolled out without the rest of the role: --tags overlay_check.
+- name: Overlay check
+  ansible.builtin.import_tasks: overlay_check.yml
+  tags: [overlay_check]

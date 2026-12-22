@@ -161,6 +161,8 @@ Admission `-version` labels (see "Pod Security Admission (#160)").
 
 #### Upgrade Procedure
 
+For a minor upgrade, start with the gates in "Platform Upgrade Train (#285)" below.
+
 Patch upgrades within one minor are done in place, without draining: `k3s.service` and
 `k3s-agent.service` use `KillMode=process`, so containers keep running while k3s restarts. Draining
 would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui)
@@ -210,6 +212,10 @@ kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2
 9. After the last node, and after any apt run in the same window, run the stale-engine check of "Stale
    engines after an iscsid restart (#362)" again. The k3s restart itself does not invalidate Longhorn
    engines; an `iscsid` restart does (needrestart after an apt upgrade, an `open-iscsi` package upgrade).
+
+The lost-pod-network bug of the MacBook nodes (#412) is fixed upstream only in v1.35.11, v1.36.7 and
+v1.37.3 or later. An upgrade to v1.33 or v1.34 does not fix it: keep the self-heal ("Pod network lost
+on a MacBook node (#412)").
 
 **Rollback** (per node, the unit flags work with the previous patch release too):
 
@@ -2286,12 +2292,11 @@ n8n's TypeORM migrations against its SQLite database are forward-only in practic
 runbook below before upgrading, and never point an older image at a database a newer image has
 already migrated.
 
-> **Note:** OIDC single sign-on is an enterprise feature that the n8n community edition does not
-> unlock (owner confirmed 2026-10-22): `/rest/settings` reports `enterprise.oidc: false` although
-> the env-managed OIDC settings (`N8N_SSO_MANAGED_BY_ENV`, `N8N_SSO_OIDC_*`) are applied and the log
-> prints "OIDC login is enabled — applying OIDC SSO env vars" — that log line is not evidence of a
-> working SSO login. The owner signs in with a local n8n account; hardening of that login is tracked
-> in #121 and #280. Post-upgrade smoke tests use the local account, not OIDC.
+> **Note:** n8n has no single sign-on: OIDC is an enterprise feature that the community edition does not
+> unlock (owner confirmed 2026-10-22, `/rest/settings` reports `enterprise.oidc: false`). The OIDC
+> variables were therefore removed from the Deployment (#383). The owner signs in with a local n8n
+> account; hardening of that login is tracked in #121 and #280. Post-upgrade smoke tests use the local
+> account.
 
 #### Pinned defaults (#342)
 
@@ -2447,10 +2452,48 @@ LITELLM_BASE_URL=http://localhost:4000 LITELLM_MASTER_KEY=sk-... ./scripts/smoke
 
 #### Upgrade
 
-1. Update image tag in `cluster/apps/litellm/deployment.yaml` to new pinned version
-2. Check [LiteLLM release notes](https://github.com/BerriAI/litellm/releases) — avoid known malicious versions (e.g., 1.82.7, 1.82.8) — and that the `GENERIC_ROLE_MAPPINGS_*` env names still exist (see "SSO roles")
-3. Re-run: `ansible-playbook infra/playbooks/53_litellm.yml`
-4. Confirm: `kubectl rollout status deployment/litellm -n apps`
+Pull request:
+
+1. Read the [release notes](https://github.com/BerriAI/litellm/releases) and the
+   [security advisories](https://github.com/BerriAI/litellm/security/advisories) for every version in
+   between. Never use 1.82.7, 1.82.8 or 1.107.0 (malicious releases).
+2. Check that the `GENERIC_ROLE_MAPPINGS_*` env names still exist in the new tag (see "SSO roles").
+3. Resolve the multi-arch index digest and verify its signature. Releases since 2026-11-15 are signed
+   keyless by the vendor's release workflow:
+
+   ```bash
+   cosign verify \
+     --certificate-identity https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     ghcr.io/berriai/litellm-non_root@sha256:<index digest>
+   ```
+
+4. Update the `image:` line in `cluster/apps/litellm/deployment.yaml` and the comment above it.
+
+Rollout (owner):
+
+1. Save the pod logs if they are still needed: the rollout replaces the pod.
+2. Back up the `litellm` database ("Backup & rollback for image updates" → "LiteLLM (Postgres `litellm`
+   database)"). The virtual keys, budgets and spend live only there, and migrations are forward-only.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`, then `kubectl -n apps rollout status deploy/litellm`.
+   Since v1.108 a failed migration ends the container with `Database migration cannot proceed` or
+   `Database setup failed` in its log; the old pod keeps serving, and the playbook's wait times out.
+4. Run the smoke test ("Verify" above) and one chat in Open WebUI.
+
+Rollback: never start an older image on the migrated database.
+
+1. Revert the version change on `main`, update the checkout and check that the `image:` line names the old
+   version.
+2. Restore the backup ("Restore paths" → LiteLLM in the same runbook), but leave out the last command, the
+   scale to 1: the Deployment still has the new image, which would migrate the restored database again.
+3. `ansible-playbook infra/playbooks/53_litellm.yml`: it sets the old image and `replicas: 1` together, so
+   the old version is the first to start on the restored database.
+
+Coming from v1.102: an exhausted budget now answers HTTP 422 instead of 429. Clients that relied on 429
+need `litellm_settings.budget_exceeded_status_code: 429` in the config.
+
+The `litellm-non_root` image ends with the 1.110 line. Later versions ship as `berriai/litellm` with
+another uid (65532) and entrypoint: change the image name, `runAsUser` and `runAsGroup` together.
 
 > **Rollout wait:** the playbook's rollout-wait task ("LiteLLM Rollout warten") uses the
 > `kubectl rollout status` conditions (#58) except its progress-deadline check: new spec observed,
@@ -2633,7 +2676,7 @@ curl -s 'http://localhost:9090/api/v1/rules' | jq '.data.groups[] | select(.name
 
 **Web analytics rollup gate (homelab#350, WA-3a).** The `webanalytics-rollup` collector ships disabled and exports no gauge, so the rule change is inert until data-service enables it. Order: merge the homelab change, the owner runs `ansible-playbook infra/playbooks/41_monitoring.yml` (with `--check --diff` first), records the run in homelab#350, and verifies read-only that the live rule carries the new class: `kubectl -n monitoring get prometheusrule kube-prometheus-stack-homelab-netmon -o yaml | grep -o webanalytics-rollup | wc -l` prints `6` (three occurrences in the 26h rule, three in the catch-all exclusion). Also check the selector operators, not only the count: `... | grep -o 'collector=~"[a-z|-]*webanalytics-rollup"' | wc -l` prints `3` and `... | grep -o 'collector!~"[a-z|-]*webanalytics-rollup[a-z|-]*"' | wc -l` prints `3`. Then confirm that Prometheus itself runs the new rules (a delayed or failed reload would keep the old catch-all): in the Prometheus UI or `/api/v1/rules`, both `NetmonCollectorStale` expressions (26h class and 15m catch-all) contain the rollup with `=~` and `!~` respectively, and each active expression equals the checked-in rule in `cluster/values/kube-prometheus-stack.yaml` (compare the whole expression, not only the selector). Only then is the data-service change that sets `netmon.collectors.webanalytics-rollup.enabled=true` merged (it links the #350 comment with the playbook run). Without the live rule, the enabled collector would fall into the 15m catch-all. Rollback after the collector is enabled: disable the collector in data-service first, then revert the rule change and re-run `41_monitoring.yml`; reverting the rule first would put the rollup into the 15m class and page. Wait until the disabled configuration has reached the running data-service Pod (new Pod Ready, `/api/webanalytics/status` shows the collector disabled) `up{job="data-service"} == 1` (a healthy scrape, so a missing gauge is not the result of a failed scrape) and Prometheus no longer has a `netmon_collector_last_success_timestamp_seconds{collector="webanalytics-rollup"}` series, before reverting the rule.
 
-**`NetmonDataServiceDown`** (warning, `for: 10m`) fires when Prometheus cannot scrape data-service, or has no target for it at all. Check `kubectl -n apps get pods -l app=data-service`, `flux get kustomizations data-service -n flux-system`, `kubectl -n monitoring get servicemonitor data-service` and the NetworkPolicy `kubectl -n apps get networkpolicy data-service`: its Prometheus selector must still match the Prometheus pod labels ("data-service NetworkPolicy (#127)"). The alert also fires during a planned scale-to-0 or Flux suspend, so silence it in Alertmanager for planned downtime.
+**`NetmonDataServiceDown`** (warning, `for: 10m`) fires when Prometheus cannot scrape data-service, or has no target for it at all. Check `kubectl -n apps get pods -l app=data-service`, `flux get kustomizations data-service -n flux-system`, `kubectl -n monitoring get servicemonitor data-service` and the NetworkPolicy `kubectl -n apps get networkpolicy data-service`: its Prometheus selector must still match the Prometheus pod labels ("data-service NetworkPolicy (#127)"). If the pod is healthy and the target page of Prometheus shows `HTTP status 406`, the `Accept` header is the cause (#418): `scrapeProtocols` on the ServiceMonitor must not contain `PrometheusText1.0.0`; re-run playbook 41. The alert also fires during a planned scale-to-0 or Flux suspend, so silence it in Alertmanager for planned downtime.
 
 ### Web analytics (WA-5): alerts, Cloudflare rules and owner checks
 
@@ -4184,17 +4227,10 @@ Re-run the rollout (`ansible-playbook infra/playbooks/54_club_assistant.yml` aft
 image tag) to scale the Deployment back up with the new image — do not `scale --replicas=1`
 manually onto the old image.
 
-> **Gotcha:** never run `ansible-playbook infra/playbooks/54_club_assistant.yml --check` while
-> Open WebUI is scaled to 0. The playbook's rollout-wait task ("Open WebUI Rollout warten") polls
-> `status.availableReplicas == spec.replicas` with `retries: 30` / `delay: 10` (a 300s budget).
-> `--check` mode never actually applies the Deployment back to `replicas: 1`, so the condition
-> never becomes true and the play stalls through the full 300s retry budget before failing.
-> Observed 2026-08-29: a `--check` run against a scaled-to-0 Deployment stalled through that
-> budget as part of an observed ~12 min Open WebUI downtime window; `kubectl apply -f
-> cluster/apps/open-webui/{pvc,deployment,service}.yaml` recovered it directly, and the playbook
-> re-run afterwards reported `changed=0` (idempotent). For a scaled-to-0 restore or upgrade,
-> apply the manifests directly with `kubectl apply` first, then run `54_club_assistant.yml`
-> afterwards for idempotency — never use `--check` as the first step while replicas=0.
+> **Note:** a `--check` run of `54_club_assistant.yml` while Open WebUI is scaled to 0 no longer hangs
+> (#58): the rollout wait uses the `kubectl rollout status` conditions, which `replicas: 0` meets at once.
+> The check says nothing about the start of the new pod; a real run waits up to 900 s for it. If the
+> wait ends in an error, the rollout itself continues: `kubectl -n apps rollout status deploy/open-webui`.
 
 Optional no-downtime pre-copy of `webui.db` only, useful if you want a snapshot *before* scaling
 to 0 (e.g. to diff schema before/after):
@@ -4494,6 +4530,7 @@ If no reconnect shows up within about 2 minutes, force it: `kubectl -n apps dele
   kubectl -n apps exec -it postgresql-0 -c postgresql -- psql -U postgres -c "CREATE DATABASE litellm OWNER litellm;"
   kubectl -n apps cp ~/homelab-backups/<date>/litellm.dump postgresql-0:/tmp/litellm.dump -c postgresql
   kubectl -n apps exec postgresql-0 -c postgresql -- pg_restore -U postgres -d litellm --no-owner --role=litellm /tmp/litellm.dump
+  # Version rollback: leave this line out (see "LiteLLM" -> "Upgrade" -> Rollback)
   kubectl -n apps scale deploy/litellm --replicas=1
   ```
   A database recreated with `CREATE DATABASE`, or restored from a `pg_dumpall` taken before #163, gets the
@@ -5072,6 +5109,250 @@ ssh raspi5 "sudo systemctl start k3s"
 
 ---
 
+## Platform Upgrade Train (#285)
+
+Order and gates for Epic #65. One hop = one row = one maintenance window. For every hop: work through
+the common gate, then the gate of the component. The child issue holds the details of its hop.
+
+### Hop order
+
+Versions checked on 2026-12-22. Take the newest patch of the same minor on the day, except Longhorn
+1.11 (see the matrix).
+
+| # | Component | From → to | Needs before it | Duration | Way back | Issue |
+|---|---|---|---|---|---|---|
+| 1 | Longhorn | 1.7.2 → 1.8.2 | – | B | **none** | #286 |
+| 2 | Longhorn | 1.8.2 → 1.9.2 | 1 | B | **none** | #286 |
+| 3 | cert-manager | 1.17.1 → 1.18.6 | – | C | yes | #287 |
+| 4 | cert-manager | 1.18.6 → 1.19.6 | 3 | C | yes | #287 |
+| 5 | k3s | 1.32.13 → 1.33.13+k3s2 | 2 | A | datastore restore | #289 |
+| 6 | kube-prometheus-stack | 69.3.1 → 96.9.1 | – | D | partly (Grafana) | #290 |
+| 7 | Longhorn | 1.9.2 → 1.10.5 | 2 | B | **none** | #293 |
+| 8 | Longhorn | 1.10.5 → 1.11.2 | 7 | B | **none** | #293 |
+| 9 | k3s | 1.33 → 1.34.13+k3s1 | 4, 5, 6, 8 | A | datastore restore | #291 |
+| 10 | Longhorn | 1.11.2 → 1.12.2 | 8, 9 | B | **none** | #293 |
+| 11 | k3s | 1.34 → 1.35.12+k3s1 | 9, 10 | A | datastore restore | #295 |
+| 12 | Flux | 2.8.5 → 2.9.6 | 9 | E | yes | #292 |
+| 13 | Longhorn | 1.12.2 → 1.13.1 | 9, 10 | B | **none** | #293 |
+| 14 | cert-manager | 1.19.6 → 1.20.5 | 4 | C | yes | #294 |
+| 15 | cert-manager | 1.20.5 → 1.21.4 | 5, 14 | C | yes | #294 |
+| 16 | Flux | 2.9.6 → 2.10.2 | 11, 12 | E | **blocked by CRDs** | #296 |
+| 17 | k3s | 1.35 → 1.36.8+k3s1 | 11, 12, 15 | A | datastore restore | #297 |
+
+Any order that respects "Needs before it" is fine. Do not rest on 1.33 or 1.34: both are end of life.
+
+Duration: **A** 5–10 min per playbook run and node; the 1.32.13 hop took 7–20 min per node (#139).
+**B** 3–5 min playbook plus the engine upgrade, not measured yet. **C** 3–5 min. **D** 10–15 min.
+**E** not measured yet. Add about 10 min for the backups. Write the real time into the child issue.
+
+### Version matrix
+
+| Component | Kubernetes versions | Note |
+|---|---|---|
+| Longhorn 1.7.2 (live) | tested up to 1.30 | already outside its tested range |
+| Longhorn 1.8.2, 1.9.2 | tested 1.31–1.33 | |
+| Longhorn 1.10.5 | tested 1.30–1.33 | |
+| Longhorn 1.11.2 | tested 1.32–1.35 | bridge from 1.33 to 1.34; does **not** contain the fix for #362 |
+| Longhorn 1.11.3 | **needs ≥ 1.34** | not used: the chart metadata still says ≥ 1.25, but its CSI provisioner needs 1.34 |
+| Longhorn 1.12.2 | tested 1.34–1.37 | fixes the slow volume release on k3s ≥ 1.35.9 (longhorn#14182), and #362 per volume, once its engine is upgraded |
+| Longhorn 1.13.1 | needs ≥ 1.34, tested up to 1.36 | |
+| cert-manager 1.17, 1.18 | 1.29–1.33 | |
+| cert-manager 1.19 / 1.20 / 1.21 | 1.31–1.35 / 1.32–1.35 / 1.33–1.36 | 1.22.0 (2026-12-17): 1.34–1.38 |
+| Flux 2.8 / 2.9 / 2.10 | 1.33–1.35 / 1.34.1–1.36 / 1.35.2–1.37 | live 2.8.5 is outside its range until hop 5; 2.10 needs ≥ 1.36.1 on 1.36 |
+| kube-prometheus-stack 96.9.1 | ≥ 1.25 | chart metadata |
+
+Kubernetes end of life: 1.32 2026-02-28 · 1.33 2026-06-28 · 1.34 2026-10-27 · 1.35 2027-02-28 ·
+1.36 2027-06-28.
+
+Sources, all read on 2026-12-22: Longhorn "Best Practices" per version
+([1.12.2](https://longhorn.io/docs/1.12.2/best-practices/)) and
+[release notes](https://github.com/longhorn/longhorn/releases);
+[cert-manager supported releases](https://cert-manager.io/docs/releases/);
+[Flux release notes](https://github.com/fluxcd/flux2/releases) of 2.8.0, 2.9.0 and 2.10.0;
+[chart index](https://prometheus-community.github.io/helm-charts/index.yaml);
+[k3s channels](https://update.k3s.io/v1-release/channels);
+[Kubernetes patch releases](https://kubernetes.io/releases/patch-releases/). Check the row of your hop
+again on the day.
+
+### Once, before the first hop
+
+- [ ] Every node prints `cgroup2fs` for `stat -fc %T /sys/fs/cgroup`. From 1.35 on, the kubelet does not
+      start on cgroup v1.
+- [ ] Mac: helm-diff installed ("Local Tooling"); `kubectl` within one minor of the cluster, check again
+      before every k3s hop.
+- [ ] The self-heal for a lost pod network (#412) is live on both MacBooks. k3s fixes the cause only from
+      1.35.11 and 1.36.7 on, so hops 5 and 9 do not help.
+
+### Common gate (every hop)
+
+**1. Go or no-go.** One "no" = no hop today.
+
+- [ ] The PR of the hop is merged (Flux: ready, not merged), CI is green, and it bumps the pin and
+      `.github/helm-tracking/Chart.yaml` together. A k3s bump also changes both checksums.
+- [ ] Release notes of the target are read. No other change today, the last hop is at least 24 h old.
+- [ ] No snapshot (02:00), restic (03:00) or trim (05:00) job runs during the window.
+- [ ] Nodes `Ready`, no unhealthy pods, `flux get kustomizations -A` all `Ready`, `kubectl get cert -A`
+      all `True`, no alert firing except `Watchdog` and `InfoInhibitor`. `Watchdog` must be visible in
+      Alertmanager; if it is not, silence proves nothing.
+- [ ] kine compaction lag below 50k ("Early warning: `K3sDatastoreLarge` (#150)").
+- [ ] Every attached volume is `healthy`. Two replicas for all except Prometheus (#407). **PostgreSQL on one
+      replica (#419) = no k3s and no Longhorn hop.**
+
+  ```bash
+  kubectl -n longhorn-system get volumes.longhorn.io -o custom-columns='PVC:.status.kubernetesStatus.pvcName,REPLICAS:.spec.numberOfReplicas,STATE:.status.state,HEALTH:.status.robustness,ENGINE:.status.currentImage'
+  ```
+
+- [ ] Both MacBooks are up for less than 324 000 s (3.75 d). They hard-reset at 432 000 s ("MacBook nodes:
+      controlled reboots (#102)", #367), and that must not fall into the window (up to 6 h) or the 24 h
+      after it.
+      Above the limit: reboot that node first, wait until all volumes are `healthy`, then start.
+
+  ```bash
+  for ip in 192.168.1.66 192.168.1.16; do ssh ansible@$ip "hostname; cut -d. -f1 /proc/uptime"; done
+  ```
+
+**2. Backup, and proof that it is readable.** On the LAN, right before the hop.
+
+- [ ] App data: `./scripts/backup-app-data.sh` exits 0, and `shasum -a 256 -c SHA256SUMS` prints only `OK`
+      ("App-data backups to the operator's Mac (#64)" → Verification).
+- [ ] Datastore: run "Manual Backup", then "Restore Test (Non-Destructive)" under "Backup (Restic)". The
+      integrity check prints `('ok',)`. Write the snapshot ID and the k3s version into the child issue.
+- [ ] Off the node: `./scripts/copy-restic-repo.sh` ends without an error.
+
+**3. Hop.** Run the playbook with `--check --diff` first (`20_k3s.yml`: `--check` only), read the output,
+then apply. The output shows more than this hop → stop. Two limits:
+
+- Never add `-v`: with it, `40_platform.yml` prints the tunnel token.
+- Hop 6: the Helm task of `41_monitoring.yml` hides its output (`no_log`), so the dry run shows none of the
+  chart changes. Compare the rendered charts in the hop PR instead (#290).
+
+**4. After.** Repeat the checks of step 1, then log in at `furchert.ch/dashboard` and open Grafana. Repeat
+the checks after 24 h; only then is the hop done. Post versions, times and results in the child issue.
+
+**Stop** when a check fails and the reason is not clear within 15 minutes, or when the same step fails
+twice. Do not start the next hop to repair this one. If the component has a way back, take it; if not,
+leave the cluster as it is, collect logs and fix forward. After a rollback, also revert the pin in git:
+the next playbook run would upgrade again.
+
+### Gate: k3s (hops 5, 9, 11, 17)
+
+- **Backup:** the datastore snapshot from the common gate is the only way back. It must come from the old
+  minor, taken in this window.
+- **Before:** "Upgrade Procedure" under "k3s", steps 1–3 (stale engines, two cloudflared replicas, keep the
+  old binary). The values in `40_platform.yml` fit the Traefik chart of the new release: 1.33.13+k3s2,
+  1.34.13 and 1.35.12 ship chart 40.
+- **Hop:** same section, steps 4–9: raspi5 first, then one MacBook at a time. An agent that stays down for
+  more than 5 minutes loses its pods to other nodes.
+- **After:** all nodes on the new version; `helm history traefik-crd -n kube-system` ends with `deployed`
+  and the Traefik CRDs exist (on the last hop an old job removed four of them, #139); on each MacBook
+  `ip -br a show flannel.1` and `ip route show dev flannel.1` show the device and one route per other node.
+- **Way back:** only the binary within one minor ("Rollback" in that section). Across a minor also the
+  datastore ([k3s docs](https://docs.k3s.io/upgrades/roll-back)); never rehearsed here: stop `k3s-agent` on
+  both MacBooks, put the old binary on all three nodes, restore the noted snapshot on raspi5 ("Full
+  Restore", "Same card, k3s installed"), then start the agents. Everything changed in the cluster since the
+  snapshot is lost, so decide within the window.
+- **Stop:** raspi5 is not `Ready` after 5 minutes → no agent is touched.
+
+### Gate: Longhorn (hops 1, 2, 7, 8, 10, 13)
+
+- **Backup:** there is no downgrade, and snapshots live on the same disks. The app-data dump is the only way
+  out: also run restore test (a) of "App-data backups to the operator's Mac (#64)".
+- **Before:** no volume is `faulted`; "Stale engines after an iscsid restart (#362)" prints `ok` everywhere
+  (needed before every k3s and Longhorn hop until all engines run 1.12.2);
+  all volumes run the engine image of the current version; at least 10 GB free on `/` of every node.
+  - Hop 7: every Longhorn CRD stores only `v1beta2`. This prints `OK` with the number of CRDs:
+
+    ```bash
+    kubectl get crd -o json | jq -e -r '[.items[] | select(.spec.group == "longhorn.io")] as $crds
+      | [$crds[] | select(.status.storedVersions != ["v1beta2"]) | .metadata.name] as $bad
+      | if ($crds | length) == 0 then error("no Longhorn CRDs found")
+        elif ($bad | length) > 0 then error("not migrated: \($bad | join(", "))")
+        else "OK: \($crds | length) Longhorn CRDs" end'
+    ```
+
+  - Hop 10: Longhorn now creates its own NetworkPolicies. Volumes must still attach afterwards.
+- **Hop:** `30_longhorn.yml`. Then upgrade the engine of every volume in the UI ("Longhorn UI (Internal
+  Only)", Volume → Upgrade Engine), one at a time, PostgreSQL last. Longhorn does not do this by itself.
+- **After:** the `ENGINE` column shows the new version for every volume; the three recurring jobs exist
+  ("Recurring Snapshots (#63)"); a volume attaches: restart Open WebUI and open it.
+- **Way back:** none. If only the pre-upgrade job failed, nothing has changed: `helm rollback` to the
+  previous revision.
+- **Hop 10, known problem:** Longhorn renews its webhook certificate once, and depending on timing all
+  `longhorn-manager` pods then crash-loop with `x509: certificate signed by unknown authority`. The playbook
+  shows nothing for up to 15 minutes, so watch the pods in a second terminal from the start:
+  `kubectl -n longhorn-system get pods -l app=longhorn-manager -w`. If it happens, do **not** roll back; follow
+  the [Longhorn guide](https://longhorn.io/kb/troubleshooting-webhook-ca-upgrade-deadlock/). Volumes keep
+  running. Then run `30_longhorn.yml` again (a timeout leaves the Helm release as failed); it must end without
+  an error before any engine is upgraded.
+- **Stop:** a volume is `degraded` for more than an hour, or one engine upgrade fails → leave the other
+  engines alone.
+
+### Gate: cert-manager (hops 3, 4, 14, 15)
+
+- **Backup:** the common gate is enough; the certificates are in the datastore.
+- **Before:** both ClusterIssuers `Ready`, no certificate expires within 14 days.
+- **Hop:** `40_platform.yml`; the chart upgrades its CRDs.
+  - Hop 15: the chart renames the metrics port of its Service. The hop PR also changes the port of the
+    ServiceMonitor `cert-manager` in `41_monitoring.yml` from `tcp-prometheus-servicemonitor` to
+    `http-metrics`, and `41_monitoring.yml` runs right after `40_platform.yml`. Otherwise `CertManagerDown`
+    fires after 15 minutes although cert-manager is healthy. After: `up{job="cert-manager"}` is 1.
+- **After:** `kubectl get clusterissuer` and `kubectl get cert -A` all `True`. Then prove that issuing works
+  (since 1.18, every renewal also creates a new private key):
+
+  ```bash
+  kubectl apply -f - <<'EOF'
+  apiVersion: cert-manager.io/v1
+  kind: Certificate
+  metadata: {name: upgrade-test, namespace: platform}
+  spec:
+    secretName: upgrade-test-tls
+    dnsNames: [upgrade-test.furchert.ch]
+    issuerRef: {name: letsencrypt-staging, kind: ClusterIssuer}
+  EOF
+  kubectl -n platform wait --for=condition=Ready certificate/upgrade-test --timeout=15m
+  kubectl -n platform delete certificate/upgrade-test secret/upgrade-test-tls
+  ```
+
+- **Way back:** `helm rollback cert-manager <revision> -n platform`. Existing certificates stay valid.
+  Hop 15: also put the old port name back and run `41_monitoring.yml` again.
+- **Stop:** the test certificate is not `Ready` after 15 minutes ("DNS-01 Challenge Debug").
+
+### Gate: Flux (hops 12, 16)
+
+- **Backup:** git holds the manifests, the datastore snapshot the objects.
+- **Before:** both checks of "Stored API versions (before a Flux minor upgrade)" pass. Hop 12: the unused
+  copy `cluster/flux-system/flux-system/gotk-components.yaml` is removed in its own PR.
+- **Hop:** the PR regenerates `cluster/flux-system/gotk-components.yaml`. **Merging it is the rollout**: Flux
+  updates itself from `main`. Merge only inside the window.
+- **After:** all controllers run the new version (`kubectl -n flux-system get deploy -o wide`),
+  `flux get all -A` is `Ready`, and the next image bump lands.
+- **Way back:** revert the PR. If Flux no longer reconciles, apply the old file by hand. Hop 16: 2.10 stores
+  `Alert` and `Provider` as `v1`, which the CRDs of 2.9 do not know, so the revert fails on them,
+  even though no such object exists here: the CRD status keeps `v1` as a stored version. Fix forward.
+- **Stop:** a Kustomization is not `Ready` after 15 minutes. The apps keep running without Flux.
+
+### Gate: kube-prometheus-stack (hop 6)
+
+- **Backup:** `grafana-data.tgz` from the common gate, plus a "Longhorn volume snapshot" of the Grafana PVC.
+- **Before:** read the
+  [upgrade notes](https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/UPGRADE.md)
+  from 70 to 96 against `cluster/values/kube-prometheus-stack.yaml`; 90 and 95 drop old values. Apply the
+  CRDs of the target version first, Helm does not.
+- **Hop:** `41_monitoring.yml`. Alerts are blind during the hop.
+- **After:** all targets `up`, all custom rules loaded, dashboards open, the metrics history is still there,
+  and a test alert arrives in Discord within a minute (Alertmanager port-forward: "Access"):
+
+  ```bash
+  curl -s -X POST -H 'Content-Type: application/json' http://localhost:9093/api/v2/alerts \
+    -d '[{"labels":{"alertname":"UpgradeTest","severity":"warning"}}]'
+  ```
+
+- **Way back:** `helm rollback kube-prometheus-stack <revision> -n monitoring`; the new CRDs stay. Grafana
+  migrates its database one way: scale it to 0 and restore the PVC before the old version starts.
+- **Stop:** the test alert does not arrive and the cause is not clear after 30 minutes → roll back.
+
+---
+
 ## Node Operations
 
 ### Drain and Reboot
@@ -5136,6 +5417,22 @@ wins logind's lexical merge and Ubuntu's file is left untouched.
 
 **Rollout order matters**: `10_base.yml` (logind delay) before `20_k3s.yml` (kubelet), and one node
 at a time — mba2 first, mba1 at least 60 minutes later.
+
+**Before the first rollout: check the storage.** The reboot script looks only at the uptime, not at the
+storage (known gap, #427). A node that is already up for more than 3.5 days reboots at its next slot
+after the rollout, even if it holds the only replica of a volume. On the first install the timer waits
+for that slot; if `/var/lib/systemd/timers/stamp-homelab-scheduled-reboot.timer` is left over from an
+earlier install, a missed slot is caught up **immediately** (`Persistent=true`). Every reboot of the node
+that runs PostgreSQL stops the database and everything that uses it for a few minutes, also with two
+replicas. Always use `-l <node>`, never both MacBooks at once. Order:
+
+1. Bring the PostgreSQL volume back to two replicas (#419: prune unused images on mba2, Longhorn then
+   rebuilds by itself) and wait for `healthy`:
+   `kubectl -n longhorn-system get volumes.longhorn.io -o wide`
+2. mba2. If step 1 takes too long and the 5-day mark of mba2 is near, mba2 can go first, as long as it
+   does not hold the only healthy replica of any volume.
+3. mba1 later: only with someone at home, and when every two-replica volume is `healthy` again after the
+   reboot of mba2. It then reboots about every 4 days.
 
 ```bash
 # mba2 first. --diff is safe here.
@@ -5258,6 +5555,83 @@ Leaving it enabled also made `10_base.yml` fail on the Macs, because the service
 `state: started` and the `modprobe` task is unguarded (a `--check` run passes, a real run does
 not). The role's cleanup branch removes `/etc/watchdog.conf` and
 `/etc/modules-load.d/watchdog.conf` on the next run.
+
+### Pod network lost on a MacBook node (#412)
+
+**Symptom:** pods on mba1 or mba2 cannot reach pods on other nodes (timeouts, DNS errors), but the node
+stays `Ready` and SSH works. On the node, `ip -br a show flannel.1` reports no such device, or
+`ip route show dev flannel.1` is empty.
+
+**Cause:** the USB Ethernet adapter dropped off the bus for a moment. The kernel then removes flannel's
+VXLAN device, and flannel inside k3s v1.32.13 does not create it again. The k3s versions with the fix
+are in the upgrade procedure above and in the comments of
+[#412](https://github.com/doemefu/homelab/issues/412).
+
+**Manual fix** (running containers keep running):
+
+```bash
+ssh ansible@<mba-ip> "sudo systemctl restart k3s-agent"
+ssh ansible@<mba-ip> "ip -br a show flannel.1; ip route show dev flannel.1"   # device UP, one route per other node
+```
+
+**Self-heal** (`mac_tweaks` role, `files/homelab-overlay-check.py`): `homelab-overlay-check.timer` runs
+every minute. If the device or its routes are missing for 3 minutes, it restarts `k3s-agent`, at most
+once in 30 minutes and three times in 24 hours. It does nothing while the agent is stopped (maintenance)
+or has just started, while the node shuts down, while the node has no LAN address or default route, and
+while the API server is unreachable. The 3 minutes count only while the agent runs, the LAN is up and the
+API server answers, so a slow control plane after a power cut does not cause restarts. It never reboots
+the node. A reboot resets its counters.
+
+```bash
+ssh ansible@<mba-ip> "sudo journalctl -u homelab-overlay-check -n 20 --no-pager"   # what it did, or why it did not
+ssh ansible@<mba-ip> "cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+```
+
+| Alert (all `warning`) | Meaning | Action |
+|---|---|---|
+| `NodeOverlayDown` | No pod network for 10 minutes, so the self-heal did not help | Log above, then the manual fix. `no restart: max_per_day`: the adapter keeps failing, replace it |
+| `NodeOverlayHealed` | The self-heal restarted `k3s-agent` | Look for USB disconnects in `journalctl -k` on the node. Repeats mean a failing adapter, cable or port |
+| `NodeOverlayCheckStale` | The check has not completed for more than 10 minutes | `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` |
+
+**Known gap:** these alerts can stay silent. Alertmanager may run on the affected node, and Prometheus
+loses its volume when mba1 is affected, because its only replica is there (#407). Only an off-cluster
+heartbeat covers that (#299).
+
+**Rollout.** The self-heal has its own tag. This run installs no reboot timer and restarts neither
+`k3s-agent` nor `systemd-logind`, so it does not depend on the storage state:
+
+```bash
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check --check --diff
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check
+ansible-playbook infra/playbooks/10_base.yml -l mba2 --tags overlay_check    # second run: changed=0
+ssh ansible@<mba-ip> "systemctl list-timers homelab-overlay-check.timer; cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom"
+# expect homelab_overlay_up 1; then the same with -l mba1, then the alerts:
+ansible-playbook infra/playbooks/41_monitoring.yml
+```
+
+`--tags mac_tweaks` applies the whole role: the self-heal and also the scheduled reboot and the logind
+delay, and it restarts `systemd-logind` when those files change. Where they are missing (#367),
+`--check --diff` shows them as extra changes. Read "Before the first rollout" in "MacBook nodes:
+controlled reboots (#102)" first. To apply them without the self-heal, use
+`--tags mac_tweaks --skip-tags overlay_check`.
+
+**Drill** (mba2, not between 02:00 and 05:30). Pods on mba2 lose the pod network for up to 5 minutes; if
+auth-service runs there, no login works during that time:
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=mba2   # what the drill interrupts
+ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"
+# after 3 to 5 minutes: one restart in the log, homelab_overlay_up back to 1, NodeOverlayHealed in Discord
+```
+
+**Switch off** (one node at a time; JSON form, because `key=false` would be the string `"false"`):
+
+```bash
+# metrics and alerts only, no restarts
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_heal_enabled": false}'
+# remove everything (timer, units, script, metrics file)
+ansible-playbook infra/playbooks/10_base.yml -l <node> --tags overlay_check -e '{"mac_tweaks_overlay_check_enabled": false}'
+```
 
 ---
 
@@ -5406,7 +5780,7 @@ ssh ansible@<node> "sudo cat /etc/ssh/sshd_config.d/99-hardening.conf"
 | Playbook | Purpose | Runtime | Idempotent |
 |----------|---------|---------|------------|
 | `00_bootstrap.yml` | Initial node setup (Python, ansible user, SSH key) | 2-5 min | Yes (after first run) |
-| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) | 3-5 min | Yes |
+| `10_base.yml` | Base packages, hardening, UFW, fail2ban, MacBook scheduled reboot (#102) and pod network self-heal (`--tags overlay_check`, #412) | 3-5 min | Yes |
 | `10_base.yml` | Base packages, hardening, UFW, fail2ban, watchdog, netmon node metrics (`--tags netmon_node`); UFW, fail2ban and sshd alone: `--tags hardening` | 3-5 min | Yes |
 | `20_k3s.yml` | k3s installation and configuration | 5-10 min | Yes |
 | `30_longhorn.yml` | Longhorn storage system, default StorageClass, and daily recurring snapshot job | 3-5 min | Yes |

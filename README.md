@@ -133,7 +133,7 @@ All external access is via Cloudflare Tunnel. Canonical hostnames are configured
 
 | URL | Purpose | Used By |
 |-----|---------|---------|
-| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | n8n SSO configuration |
+| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | OIDC clients that configure themselves from the issuer |
 | `https://auth.furchert.ch/oauth2/authorize` | Authorization endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/oauth2/token` | Token endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/userinfo` | UserInfo endpoint | LiteLLM SSO |
