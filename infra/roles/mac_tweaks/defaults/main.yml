@@ -37,3 +37,22 @@ mac_tweaks_reboot_on_calendar: >-
 # feature. See templates/logind-kubelet.conf.j2 for the full reasoning.
 mac_tweaks_kubelet_inhibit_delay_enabled: true
 mac_tweaks_kubelet_inhibit_delay_seconds: 60
+
+# Pod network check and self-heal (homelab#412): when the USB Ethernet adapter re-enumerates, the
+# kernel drops flannel's VXLAN device and k3s does not recreate it. See files/homelab-overlay-check.py.
+mac_tweaks_overlay_check_enabled: true  # false = stop the timer, remove units, script and metrics file
+mac_tweaks_overlay_heal_enabled: true  # false = metrics only, never restarts k3s-agent
+mac_tweaks_overlay_script: /usr/local/sbin/homelab-overlay-check
+mac_tweaks_overlay_device: flannel.1
+# k3s pod CIDR: same value as hardening_k3s_pod_cidr (roles cannot read each other's defaults).
+mac_tweaks_overlay_pod_cidr: "10.42.0.0/16"
+mac_tweaks_overlay_node_ip: "{{ ansible_host }}"
+# Same expression as k3s_server_host in the k3s role.
+mac_tweaks_overlay_api_host: "{{ hostvars[groups['k3s_server'][0]]['ansible_host'] }}"
+mac_tweaks_overlay_api_port: 6443
+mac_tweaks_overlay_down_seconds: 180  # continuously down before a restart
+mac_tweaks_overlay_agent_min_active_seconds: 300
+mac_tweaks_overlay_restart_min_interval_seconds: 1800
+mac_tweaks_overlay_restart_max_per_day: 3  # rolling 24 h
+# Must match storage_textfile_collector_dir and netmon_node_textfile_dir.
+mac_tweaks_overlay_textfile_dir: /var/lib/node_exporter/textfile_collector

@@ -32,13 +32,12 @@ Dieses Repository ist die **vollständige Infrastructure-as-Code Grundlage** fü
 | Hostname | Hardware            | Arch  | RAM  | k3s-Rolle             | Besonderheiten              |
 |----------|---------------------|-------|------|-----------------------|-----------------------------|
 | `raspi5` | Raspberry Pi 5      | arm64 | 8 GB | Control-Plane + Worker | Backup-Target (USB/SSD)    |
-| `raspi4` | Raspberry Pi 4      | arm64 | 4 GB | Worker                | —                           |
 | `mba1`   | MacBook Air 2020 i5 | amd64 | 8 GB | Worker                | T2-Chip, Lid-close-Fix, Quad-Core |
 | `mba2`   | MacBook Air 2019 i5 | amd64 | 8 GB | Worker                | T2-Chip, Lid-close-Fix, Dual-Core |
 
 > ⚠️ **Vor M1 (MBAs):** T2-Chip Ubuntu-Kompatibilität auf beiden MBAs testen (`apple-bce` Modul, USB-C Ethernet empfohlen). Pi-Nodes sind bereits provisioniert.
 
-> **`ha_host` gesetzt:** `mba1` — MacBook Air 2020 (8 GB, Quad-Core). Home Assistant läuft bewusst ausserhalb von k3s (Docker). Entscheidung getroffen in M1, abweichend von ursprünglicher Empfehlung (pi4), da mba1 mehr Ressourcen bietet.
+> **Home Assistant:** planned in M1 as Docker on `mba1` (`ha_host`), later ran in k3s; the in-cluster instance was removed on 2026-12-12 and a separate install outside the cluster replaces it.
 
 **Netzwerk-Voraussetzungen:**
 - Statische IPs oder DHCP-Reservierungen für alle Nodes (k3s erfordert stabile IPs)
@@ -69,7 +68,7 @@ Die **Rolle** (Control-Plane vs. Worker) wird einmalig in `hosts.yml` via Gruppe
 ## Scope
 
 ### In Scope
-- Ansible: Base OS, Hardening, Storage Mounts, Docker (für HA), k3s, MBA-spezifische Tweaks
+- Ansible: Base OS, Hardening, Storage Mounts, k3s, MBA-spezifische Tweaks (no Docker)
 - k3s: 1 Control-Plane (Pi5) + 3 Worker, beliebig erweiterbar
 - Storage: Longhorn als Default StorageClass (Replication Factor 2)
 - Ingress/TLS: Traefik + cert-manager
@@ -96,7 +95,7 @@ Die **Rolle** (Control-Plane vs. Worker) wird einmalig in `hosts.yml` via Gruppe
 | Storage        | Longhorn (Replication Factor 2)              |
 | Backup-Ziel    | ~~Externer USB/SSD am Pi5, Restic~~ → manual app-data dumps to the operator's Mac + restic on raspi5 (#64, 2026-09-08) |
 | Host-Detection | Ansible Facts (Arch, RAM) + Rolle via Gruppe |
-| Home Assistant | Docker (nicht in k3s), `ha_host=mba1`        |
+| Home Assistant | removed from the cluster 2026-12-12 (separate install outside it) |
 | DNS            | `furchert.ch` via Cloudflare DNS             |
 
 ---
@@ -128,14 +127,14 @@ Die **Rolle** (Control-Plane vs. Worker) wird einmalig in `hosts.yml` via Gruppe
 
 ### External Access
 - **Cloudflare Tunnel** (cloudflared als Deployment im Cluster)
-- Tunnel → Traefik Ingress → nur explizit konfigurierte Services
+- Tunnel → cluster Service directly (routes in `cf_ingress_body`, `40_platform.yml`) → nur explizit konfigurierte Services; Traefik serves in-cluster/LAN ingress only
 - Alles andere bleibt intern unerreichbar
 
 ### Gepinnte Versionen (bei Projektstart zu befüllen)
 
 | Komponente            | Version |
 |-----------------------|---------|
-| k3s                   | v1.32.2+k3s1 |
+| k3s                   | v1.32.13+k3s1 |
 | Longhorn              | 1.7.2        |
 | cert-manager          | v1.17.1      |
 | kube-prometheus-stack | 69.3.1       |
@@ -157,8 +156,7 @@ LAN
  │
  ├─ pi4 (arm64, 4GB) — k3s Worker
  │   ├─ Longhorn Replica Storage
- │   ├─ Workloads
- │   └─ Docker: Home Assistant (TBD)
+ │   └─ Workloads (any node)
  │
  ├─ mba1 (amd64, 8GB) — k3s Worker
  │   ├─ Longhorn Replica Storage
@@ -168,7 +166,7 @@ LAN
      ├─ Longhorn Replica Storage
      └─ Workloads
 
-Internet → Cloudflare Tunnel → cloudflared (Cluster) → Traefik → explizite Services
+Internet → Cloudflare Tunnel → cloudflared (Cluster) → cluster Service (explicit routes only; Traefik = LAN ingress)
 ```
 
 ---
@@ -191,12 +189,12 @@ homelab/                         ← GitHub Repo Root
 │   │       ├─ k3s_server.yml    ← Control-Plane spezifisch
 │   │       ├─ k3s_agent.yml     ← Worker spezifisch
 │   │       ├─ mac.yml           ← MBA-spezifische Overrides
-│   │       └─ docker_hosts.yml  ← HA-Node
+│   │       └─ docker_hosts.yml  ← HA-Node (never used: Home Assistant now runs as an external install outside this cluster)
 │   ├─ roles/
 │   │   ├─ base/                 ← OS, User, SSH, NTP, unattended-upgrades
 │   │   ├─ hardening/            ← UFW, fail2ban, SSH hardening
 │   │   ├─ storage/              ← Mount-Points, Restic-Setup
-│   │   ├─ docker/               ← Docker CE (nur HA-Node)
+│   │   ├─ docker/               ← never built (Home Assistant now runs as an external install outside this cluster)
 │   │   ├─ k3s/                  ← k3s install (server + agent, idempotent)
 │   │   ├─ longhorn_prereqs/     ← open-iscsi, nfs-common, Kernel-Module
 │   │   ├─ observability_agent/  ← Node Exporter
@@ -350,20 +348,14 @@ Reboots (z.B. nach Kernel-Updates) sind manuell — erfordern drain → reboot �
 
 ---
 
-### Cloudflare Access Policy für SSH (Zero Trust)
+### Cloudflare Access (Zero Trust)
 
-**Aktuell:** SSH via Cloudflare Tunnel ist eingerichtet (`ssh://` Protokoll + `cloudflared access ssh` ProxyCommand).
-Schutz: Cloudflare Tunnel-Token + SSH Key Auth.
-
-**Ziel post-M5:** Cloudflare Zero Trust Access Policy als zweite Authentifizierungsschicht:
-- Nur autorisierte E-Mail-Adressen / Identity Provider erhalten Zugang
-- Policy über Cloudflare Dashboard oder Terraform (cloudflare/cloudflare Provider) automatisiert
-- Kurzlebige SSH-Zertifikate (Cloudflare-signiert) statt statischer Keys möglich
-
-**Minimal-Umsetzung:**
-1. Zero Trust → Access → Applications → SSH-App für `ssh.furchert.ch` anlegen
-2. Policy: Email `*@furchert.ch` oder spezifische Adresse
-3. `cloudflare_access_application` Terraform-Resource für Automatisierung
+Done for `ssh.furchert.ch`: an Access application sits in front of the SSH proxy. The owner runbook for
+`grafana`, `n8n`, `club` and `ai.furchert.ch` is DEPLOYMENT.md "Cloudflare Access for grafana, n8n, club,
+ai and ssh (#121)": an owner-only One-time PIN policy, a bypass for the one Telegram webhook path, and a
+Service Auth policy with a service token for scripts on `ai`. A read-only drift check of the applications
+is a follow-up (run from the Mac with a read-only token; never in CI). Short-lived Cloudflare-signed SSH
+certificates remain an option.
 
 ### Automatisiertes Update-Skript mit Integrationstests + Rollback
 

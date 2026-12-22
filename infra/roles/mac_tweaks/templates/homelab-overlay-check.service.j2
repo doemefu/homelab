@@ -1,0 +1,35 @@
+# Managed by Ansible (role mac_tweaks) — do not edit manually
+# No Requires/After/PartOf on k3s-agent: the check must run while the agent is down, and a
+# restart of the agent must not stop the check that ordered it.
+[Unit]
+Description=Check the pod network and restart k3s-agent when it is lost (homelab#412)
+Documentation=https://github.com/doemefu/homelab/issues/412
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {{ mac_tweaks_overlay_script }} \
+  --node {{ inventory_hostname }} \
+  --device {{ mac_tweaks_overlay_device }} \
+  --pod-cidr {{ mac_tweaks_overlay_pod_cidr }} \
+  --node-ip {{ mac_tweaks_overlay_node_ip }} \
+  --api-host {{ mac_tweaks_overlay_api_host }} \
+  --api-port {{ mac_tweaks_overlay_api_port }} \
+{% if mac_tweaks_overlay_heal_enabled %}
+  --heal \
+{% endif %}
+  --down-seconds {{ mac_tweaks_overlay_down_seconds }} \
+  --agent-min-active-seconds {{ mac_tweaks_overlay_agent_min_active_seconds }} \
+  --restart-min-interval-seconds {{ mac_tweaks_overlay_restart_min_interval_seconds }} \
+  --restart-max-per-day {{ mac_tweaks_overlay_restart_max_per_day }} \
+  --state /run/homelab-overlay/state.json \
+  --output {{ mac_tweaks_overlay_textfile_dir }}/homelab_overlay.prom
+# Longer than all timeouts in the script together (135 s).
+TimeoutStartSec=150
+RuntimeDirectory=homelab-overlay
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# "-": a missing directory must not stop the self-heal; the script then fails on the metrics only.
+ReadWritePaths=-{{ mac_tweaks_overlay_textfile_dir }}
