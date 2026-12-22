@@ -1165,7 +1165,7 @@ auth-service is Flux-auto-deployed on every merge to `main`, and it is the sole 
 
 ## 10. Security and privacy
 
-- **IP addresses are personal data.** They are admin-only in the UI. The data-service API is cluster-internal only and requires `netmon:read` from an allowed client (§7.5; v1 does not accept ROLE_ADMIN) (amended 2026-09-23, NM-0: data-service PR #18). Retention is bounded (§3.3), and nothing leaves the cluster except AbuseIPDB lookups of public IPs that crossed the §4.5 threshold.
+- **IP addresses are personal data.** They are admin-only in the UI. The data-service API is cluster-internal only and requires data-service's own audience and `netmon:read` (§7.5; v1 does not accept ROLE_ADMIN) (amended 2026-09-23, NM-0: data-service PR #18). Retention is bounded (§3.3), and nothing leaves the cluster except AbuseIPDB lookups of public IPs that crossed the §4.5 threshold.
 - **No secrets in logs:**
   - data-service never logs tokens, `Authorization` headers, GraphQL variables or AbuseIPDB keys, and `last_error` holds a class and short message only;
   - furchert-ch never logs tokens or IPs;

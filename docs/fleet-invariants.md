@@ -43,5 +43,5 @@ instead, because ID tokens never carry `typ: at+jwt`.
 signed by the issuer's test key, with `azp`, a `role` and a valid audience, must get 401) **before** its
 API is exposed through the tunnel. Remove a row only together with the service.
 
-**Related.** Audience binding of access tokens: doemefu/homelab-auth-service#101 (resource audiences) and
-the interim checks above. Logout design: furchert-ch `src/app/api/federated-logout/route.ts`.
+**Related.** Audience binding of access tokens: [`054-access-token-audiences.md`](054-access-token-audiences.md)
+(doemefu/homelab-auth-service#101). Logout design: furchert-ch `src/app/api/federated-logout/route.ts`.
