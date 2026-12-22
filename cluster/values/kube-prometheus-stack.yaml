@@ -85,6 +85,7 @@ defaultRules:
 #   homelab-platform       Flux, cert-manager and workload availability alerts (#284)
 #   homelab-mcp-hub        mcp-hub account status and scrape alerts (#178, docs/080 §7.4)
 #   homelab-webanalytics   web analytics ingest alerts (WA-5, #351, docs/100 §7.9)
+#   homelab-overlay        pod network of the MacBook nodes and its self-heal (#412)
 # ⚠️ Each of those PRs adds its own top-level additionalPrometheusRulesMap key. Git can
 # merge two such blocks without any conflict (it did for #109 + #131), leaving a
 # duplicate YAML key that Helm resolves by silently dropping one map. CI's yamllint
@@ -801,6 +802,50 @@ additionalPrometheusRulesMap:
                 10 minutes while the Deployment wants a replica, so McpHubAccountAuthExpired is blind. Check
                 `kubectl -n apps get pods -l app=mcp-hub`, `kubectl -n monitoring get servicemonitor mcp-hub` and
                 any NetworkPolicy in apps that selects the hub; runbook in DEPLOYMENT.md "mcp-hub alerts (#178)".
+
+  # Pod network of the MacBook nodes (#412). Metrics come from homelab-overlay-check (role
+  # mac_tweaks) through the textfile collector, on mba1 and mba2 only. All warnings: an info alert
+  # would be suppressed by the InfoInhibitor. Alertmanager itself can sit on the affected node, so
+  # these alerts can fail to arrive (DEPLOYMENT.md "Pod network lost on a MacBook node", #299).
+  homelab-overlay:
+    groups:
+      - name: homelab-overlay
+        rules:
+          # The self-heal restarts k3s-agent after 3 to 4 minutes, so 10 minutes means it did not help.
+          - alert: NodeOverlayDown
+            expr: homelab_overlay_up == 0
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.node }} has lost the pod network and the self-heal did not restore it"
+              description: >-
+                Pods on {{ $labels.node }} cannot reach pods on other nodes; the node is still Ready, so
+                Kubernetes keeps scheduling there. Check on the node: `ip -br a show flannel.1; ip route
+                show dev flannel.1` and `journalctl -u homelab-overlay-check -n 20`. Fix: `sudo systemctl
+                restart k3s-agent`. Runbook in DEPLOYMENT.md "Pod network lost on a MacBook node (#412)".
+          - alert: NodeOverlayHealed
+            expr: increase(homelab_overlay_heal_restarts_total[1h]) > 0
+            for: 0m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The self-heal restarted k3s-agent on {{ $labels.node }}"
+              description: >-
+                {{ $labels.node }} had lost the pod network. Usual cause: the USB Ethernet adapter dropped
+                off the bus (`journalctl -k | grep -i usb`). If this repeats, replace the adapter or the
+                cable. Runbook in DEPLOYMENT.md "Pod network lost on a MacBook node (#412)".
+          - alert: NodeOverlayCheckStale
+            expr: time() - homelab_overlay_last_run_timestamp_seconds > 600
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "homelab-overlay-check on {{ $labels.node }} has not completed for more than 10 minutes"
+              description: >-
+                A lost pod network on {{ $labels.node }} would be neither reported nor repaired. Check
+                `systemctl status homelab-overlay-check.timer homelab-overlay-check.service` and
+                `journalctl -u homelab-overlay-check -n 20` on the node.
 
   # Web analytics (Epic #348, WA-5, #351; docs/100-web-analytics.md §7.9). Metrics come from
   # data-service (job data-service, ServiceMonitor monitoring/data-service). The collect path is dark

@@ -9,3 +9,11 @@
 - name: Reload systemd (mac_tweaks)
   ansible.builtin.systemd:
     daemon_reload: true
+
+# A changed interval only takes effect once the timer is restarted. Defined after the
+# daemon-reload handler, so it also runs after it.
+- name: Restart homelab-overlay-check.timer
+  ansible.builtin.systemd:
+    name: homelab-overlay-check.timer
+    state: restarted
+  ignore_errors: "{{ ansible_check_mode }}"
