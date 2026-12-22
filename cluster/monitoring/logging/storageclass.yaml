@@ -1,0 +1,23 @@
+# Longhorn volume with two replicas on SSD nodes only (#120). The Longhorn node tag `ssd` is set by
+# infra/playbooks/42_logging.yml (logging_ssd_nodes: mba1, mba2). raspi5 keeps the k3s datastore on an SD card, so
+# steady log writes must never land there: with one SSD node down, the volume stays degraded until the node is back.
+# Parameters are the live `longhorn` class plus nodeSelector. A StorageClass is immutable: to change one, create a new
+# class. Not the default class.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-ssd
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "2"
+  staleReplicaTimeout: "30"
+  fromBackup: ""
+  fsType: ext4
+  dataLocality: disabled
+  unmapMarkSnapChainRemoved: ignored
+  disableRevisionCounter: "true"
+  dataEngine: v1
+  nodeSelector: ssd

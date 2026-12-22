@@ -49,6 +49,7 @@ else
            cluster/apps/open-webui \
            cluster/apps/club-mcp \
            cluster/monitoring/coroot-node-agent \
+           cluster/monitoring/logging \
            cluster/apps \
            cluster; do
     dirs+=("${repo_root}/${d}")

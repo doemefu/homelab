@@ -1,0 +1,86 @@
+# Access to the log pipeline (#120). VictoriaLogs has no authentication, and one port (9428) serves ingest, query and
+# metrics. A NetworkPolicy cannot tell these apart, so the three clients below can technically use all of them;
+# everything else in the cluster is kept out.
+# LIMIT: Kubernetes always admits traffic from the pod's own node (kubelet probes rely on it), so host processes and
+# hostNetwork pods on that node still reach the port; same limit as coroot-node-agent. Broader coverage: homelab#127.
+# Applied by 42_logging.yml before the Helm releases, so the store is never reachable without them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: victoria-logs
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: victoria-logs-single
+      app.kubernetes.io/instance: victoria-logs
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        # Writes
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fluent-bit
+              app.kubernetes.io/instance: fluent-bit
+        # Reads
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: grafana
+              app.kubernetes.io/instance: kube-prometheus-stack
+        # Scrapes /metrics
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              operator.prometheus.io/name: kube-prometheus-stack-prometheus
+      ports:
+        - protocol: TCP
+          port: 9428
+  # The store never opens a connection itself.
+  egress: []
+---
+# The collector is scraped by Prometheus and may send only to the store (plus DNS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fluent-bit
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fluent-bit
+      app.kubernetes.io/instance: fluent-bit
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              operator.prometheus.io/name: kube-prometheus-stack-prometheus
+      ports:
+        - protocol: TCP
+          port: 2020
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: victoria-logs-single
+              app.kubernetes.io/instance: victoria-logs
+      ports:
+        - protocol: TCP
+          port: 9428
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

@@ -31,7 +31,7 @@ Follow this loop for **every change** to this repository:
 | k3s version pinning | `infra/roles/k3s/defaults/main.yml` (`k3s_version`) | `20_k3s.yml` |
 | Longhorn storage | `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml` | `30_longhorn.yml` |
 | Longhorn recurring snapshot/trim schedule and retention | `infra/playbooks/30_longhorn.yml` (the `daily-snapshot`, `metrics-snapshot-cleanup` and `metrics-filesystem-trim` RecurringJob tasks) | `30_longhorn.yml` |
-| Longhorn recurring snapshot per-volume exclusions (PVC labels) | the playbook owning the PVC — today `infra/playbooks/41_monitoring.yml` (Prometheus PVC) | `41_monitoring.yml` |
+| Longhorn recurring snapshot per-volume exclusions (PVC labels) | the playbook owning the PVC — today `infra/playbooks/41_monitoring.yml` (Prometheus PVC) and `cluster/values/victoria-logs-single.yaml` (logs) | `41_monitoring.yml`, `42_logging.yml` |
 | Default StorageClass | `infra/playbooks/30_longhorn.yml` (sets longhorn as default) | `30_longhorn.yml` |
 | App-data backup script (components, retention, verification) | `scripts/backup-app-data.sh` | none (run the script) |
 | restic repository copy script (copy, verification, retention) | `scripts/copy-restic-repo.sh` | none (run the script; `--dry-run` changes nothing) |
@@ -40,6 +40,7 @@ Follow this loop for **every change** to this repository:
 | Cloudflare Tunnel ingress list | `infra/playbooks/40_platform.yml` (`cf_ingress_body` fact) | `40_platform.yml` |
 | Traefik configuration | `infra/playbooks/40_platform.yml` (HelmChartConfig) | `40_platform.yml` |
 | Monitoring (Prometheus/Grafana/Alertmanager) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml` | `41_monitoring.yml` |
+| Log pipeline (store, collector, which logs are collected) | `infra/playbooks/42_logging.yml`, `cluster/values/{victoria-logs-single,fluent-bit}.yaml`, `cluster/monitoring/logging/`; test `scripts/test-log-pipeline.py` | `42_logging.yml` |
 | Alertmanager Discord webhook | `infra/playbooks/41_monitoring.yml` (Helm values) | `41_monitoring.yml` |
 | Shared app infrastructure | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` | `50_apps_infra.yml` |
 | n8n runtime | `infra/playbooks/52_n8n.yml`, `cluster/apps/n8n/` | `52_n8n.yml` |
@@ -253,15 +254,16 @@ unimplemented), so these bumps are manual:
    real run.
 
 ### Helm Chart Version Tracking (Automated Freshness Check)
-- Container images: Pinned tags for every image; the 9 platform images listed in "Digest-Pinned Platform Images" below also carry a digest (`repo:tag@sha256:...`) — Flux-managed app images (auth-service, device-service, furchert-ch, data-service) stay tag-pinned via `ImagePolicy`/Flux image automation instead
+- Container images: Pinned tags for every image; the 11 platform images listed in "Digest-Pinned Platform Images" below also carry a digest (`repo:tag@sha256:...`) — Flux-managed app images (auth-service, device-service, furchert-ch, data-service) stay tag-pinned via `ImagePolicy`/Flux image automation instead
 - Python packages: `infra/requirements.yml`
 - GitHub Actions `uses:` steps: full commit SHA with a `# vX.Y.Z` comment in `.github/workflows/{ci,codeql,helm-chart-freshness}.yml` — see the header comment in `ci.yml` for the re-pinning procedure (`gh api repos/<owner>/<repo>/git/ref/tags/<tag>`). The `Check Action Pins` job (`scripts/check-action-pins.py`, parses the workflow YAML) fails on any `uses:` value that is not a local path, a full commit SHA or a `docker://…@sha256:` digest. Dependabot's `github-actions` entry has a 7-day `cooldown` for version updates (security updates skip it)
 - CI-downloaded binaries (shellcheck, actionlint, kustomize, kubeconform, conftest, promtool in `ci.yml`): sha256-verified against the upstream release's own checksum before extraction, and the verified binary itself is the one that runs — ShellCheck in a single step with no third-party action (homelab-device-service#126)
 
 ### Digest-Pinned Platform Images
 
-The 9 platform images (open-webui, litellm, n8n, cloudflared, pgvector,
-postgres-exporter, mosquitto, mosquitto-exporter, coroot-node-agent) are pinned by **tag
+The 11 platform images (open-webui, litellm, n8n, cloudflared, pgvector,
+postgres-exporter, mosquitto, mosquitto-exporter, coroot-node-agent,
+victoria-logs, fluent-bit) are pinned by **tag
 and digest** (`repo:tag@sha256:...`), not tag alone — a tag can be
 repointed upstream/registry-side without changing what's in git, but a
 digest can't. The `image:`/`image.tag` line with its multi-arch **index**
@@ -277,6 +279,8 @@ must match: the CI job `Check Image Pins` fails otherwise.
   CI kubeconform/conftest loops like the three above)
 - `cluster/values/cloudflared.yaml` — `image.tag` (see that file's own
   comment for why the digest lives in `tag` rather than a dedicated field)
+- `cluster/values/{victoria-logs-single,fluent-bit}.yaml` — `image.tag`, bumped
+  together with the chart version in `42_logging.yml`
 - `infra/playbooks/50_apps_infra.yml` — `image:` field for pgvector,
   postgres-exporter, mosquitto, and mosquitto-exporter (embedded
   `kubernetes.core.k8s` tasks)
@@ -301,6 +305,8 @@ must match: the CI job `Check Image Pins` fails otherwise.
      "Reproducing each check locally" below (open-webui, litellm, and n8n are already
      in both directory lists; `deny-latest-image.rego` already accepts any `@sha256:...`-suffixed
      reference regardless of tag).
+   - `cluster/values/{victoria-logs-single,fluent-bit}.yaml`: the CI job `Test Log Pipeline`
+     also runs both images with the rendered config.
    - `cluster/values/cloudflared.yaml` and `infra/playbooks/50_apps_infra.yml`
      (pgvector, postgres-exporter, mosquitto, mosquitto-exporter): not rendered by
      `kustomize build` and out of scope for CI's `enforce-cluster-policies` job (see
@@ -718,7 +724,8 @@ brew install conftest
 conftest verify --policy policy/kubernetes/
 for d in cluster/apps/auth-service cluster/apps/device-service cluster/apps/data-service \
          cluster/apps/mcp-hub cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
-         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/apps cluster; do
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/monitoring/logging \
+         cluster/apps cluster; do
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
 ```

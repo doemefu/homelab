@@ -44,7 +44,7 @@ for d in cluster/apps/auth-service cluster/apps/device-service \
          cluster/apps/data-service cluster/apps/mcp-hub \
          cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
          cluster/apps/club-mcp cluster/monitoring/coroot-node-agent \
-         cluster/apps cluster; do
+         cluster/monitoring/logging cluster/apps cluster; do
   echo ">>> $d"
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
