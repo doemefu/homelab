@@ -805,8 +805,8 @@ additionalPrometheusRulesMap:
 
   # Pod network of the MacBook nodes (#412). Metrics come from homelab-overlay-check (role
   # mac_tweaks) through the textfile collector, on mba1 and mba2 only. All warnings: an info alert
-  # would be suppressed by the InfoInhibitor. Alertmanager itself can sit on the affected node, so
-  # these alerts can fail to arrive (DEPLOYMENT.md "Pod network lost on a MacBook node", #299).
+  # would be suppressed by the InfoInhibitor. A second Alertmanager runs on another node, but these
+  # alerts can still fail to arrive (DEPLOYMENT.md "Pod network lost on a MacBook node", #299).
   homelab-overlay:
     groups:
       - name: homelab-overlay
@@ -1140,6 +1140,13 @@ grafana:
 
 alertmanager:
   alertmanagerSpec:
+    # Two instances, never on the same node (#412): when one node dies or loses the pod network, the
+    # other instance can still deliver, as long as DNS and Prometheus work. Prometheus sends every
+    # alert to both; they gossip on port 9094 so that Discord gets one message. No volume: a new pod
+    # copies silences and the notification log from the other instance. DEPLOYMENT.md "Alertmanager:
+    # two instances".
+    replicas: 2
+    podAntiAffinity: hard
     resources:
       requests:
         cpu: 10m

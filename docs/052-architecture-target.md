@@ -191,6 +191,8 @@ Internet
 
 ## Authentication Flow
 
+> **Access-token contract:** which client may use which service is decided by auth-service when it issues a token (`aud`), and each service checks its own name: [`054-access-token-audiences.md`](054-access-token-audiences.md) (`homelab-auth-service#101`). The flow below is the original sketch from before Spring Authorization Server and is kept for history.
+
 ```
 1. User submits credentials
    POST /auth/login { "username": "admin", "password": "secret" }
