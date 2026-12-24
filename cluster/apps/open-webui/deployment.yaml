@@ -46,7 +46,7 @@ spec:
           # │  docs/02 §11 (decision log) before Phase 1 close (AC-0.x pending).    │
           # │  Monitor upstream for a future release that ships non-root by default. │
           # └─────────────────────────────────────────────────────────────────────────┘
-          image: ghcr.io/open-webui/open-webui:v0.14.0@sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10
+          image: ghcr.io/open-webui/open-webui:v0.14.3@sha256:49abb55aed2a250949a39c37078a997b8ab3df6a4dee1affc3e52f706349d076
           ports:
             - containerPort: 8080
           env:
