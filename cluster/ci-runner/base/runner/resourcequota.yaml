@@ -1,6 +1,7 @@
 # Second barrier behind maxRunners: one runner pod, no volumes, no Services. A repository with other sizes patches this in
 # its overlay. The numbers are max_runners times the runner's resources in playbook 56. While the previous pod is still
-# terminating, the controller waits 30 s and tries again.
+# terminating, the controller waits 30 s and tries again. The disk request is small on purpose: under disk pressure the
+# kubelet first evicts pods that use more than they requested, then goes by priority.
 apiVersion: v1
 kind: ResourceQuota
 metadata:
@@ -10,7 +11,7 @@ spec:
     pods: "1"
     requests.cpu: 500m
     requests.memory: 256Mi
-    requests.ephemeral-storage: 5Gi
+    requests.ephemeral-storage: 100Mi
     limits.cpu: "3"
     limits.memory: 3Gi
     limits.ephemeral-storage: 5Gi

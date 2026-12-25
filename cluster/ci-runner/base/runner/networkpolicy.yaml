@@ -1,8 +1,9 @@
 # Runner pods execute repository code. No ingress; egress only to cluster DNS and public HTTPS. Pods, Services, nodes,
 # the Kubernetes API and the LAN are all inside the excluded ranges.
 # LIMITS: a NetworkPolicy knows addresses, not host names, so a job can still send data to any public HTTPS server or
-# through DNS lookups, and it reaches our own public host names like any internet client. The policy controller
-# programs a new pod shortly after it starts, so the first moments of a pod are not covered.
+# through DNS lookups (internal Service names resolve too), and it reaches our own public host names like any internet
+# client. The policy controller programs a new pod shortly after it starts. The init container of the runner pod waits
+# for that, so job code never runs before the policy works (cluster/values/gha-runner-scale-set.yaml).
 # Kubernetes always admits traffic from the pod's own node to the pod.
 # Test after every k3s upgrade: DEPLOYMENT.md "CI runner".
 apiVersion: networking.k8s.io/v1

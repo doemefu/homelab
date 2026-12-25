@@ -31,6 +31,7 @@ by hand — no CI caller uses this flag.
 
 import argparse
 import datetime
+import http.client
 import json
 import os
 import re
@@ -176,8 +177,15 @@ def check_github_releases(outdated, current, errors):
             due = newer and min(
                 datetime.date.fromisoformat(published) for _, published in newer
             ) + datetime.timedelta(days=RUNNER_UPDATE_DAYS)
-        except (OSError, ValueError, LookupError, TypeError, AttributeError, yaml.YAMLError) as exc:
-            # OSError covers URLError, HTTPError, timeouts and a missing file.
+        except (
+            OSError,  # URLError, HTTPError, timeouts, a missing file
+            http.client.HTTPException,  # e.g. a truncated answer
+            ValueError,
+            LookupError,
+            TypeError,
+            AttributeError,
+            yaml.YAMLError,
+        ) as exc:
             message = "{}: {}".format(type(exc).__name__, exc)
             errors.append((name, url, message))
             if name == RUNNER:
@@ -195,8 +203,10 @@ def check_github_releases(outdated, current, errors):
     return reminder
 
 
-def build_report(outdated, current, errors):
+def build_report(outdated, current, errors, runner_reminder=""):
     lines = ["# Helm chart freshness report", ""]
+    if runner_reminder:
+        lines.extend(["**{}**".format(runner_reminder), ""])
     if outdated:
         lines.append("| Chart | Pinned | Latest | Repository |")
         lines.append("|-------|--------|--------|------------|")
@@ -293,7 +303,7 @@ def main():
 
     runner_reminder = check_github_releases(outdated, current, errors)
 
-    report = build_report(outdated, current, errors)
+    report = build_report(outdated, current, errors, runner_reminder)
     print(report)
 
     if not args.dry_run:

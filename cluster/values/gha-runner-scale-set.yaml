@@ -59,9 +59,9 @@ template:
       - name: runner # the name is fixed by the controller
         # Pinned 2.339.1 (index digest, amd64 + arm64), resolved 2026-12-21 from ghcr.io.
         # Update within 30 days of a newer release, or GitHub may send no more jobs (DEPLOYMENT.md "CI runner", "Updates").
-        image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+        image: &runner_image ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
         command: ["/home/runner/run.sh"]
-        securityContext:
+        securityContext: &runner_security
           allowPrivilegeEscalation: false
           capabilities:
             drop: ["ALL"]
@@ -69,6 +69,44 @@ template:
         volumeMounts:
           - name: work
             mountPath: /home/runner/_work
+    initContainers:
+      # The policy controller programs a new pod only some seconds after its start. This container holds the job back until
+      # the network policy works: the kubelet of the pod's own node always answers without the policy and never with it.
+      # Fails closed. A probe counts only when public HTTPS works at the same time, so a missing tool or a pod without any
+      # network never looks like a working policy. After WAIT_SECONDS it gives up; ARC then starts a new pod.
+      - name: wait-for-network-policy
+        image: *runner_image
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            open() { timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null; }
+            [[ "$HOST_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "HOST_IP is not an IPv4 address"; exit 1; }
+            blocked=0
+            SECONDS=0
+            while [ "$SECONDS" -lt "$WAIT_SECONDS" ]; do
+              if ! open "$HOST_IP" 10250 && open api.github.com 443; then blocked=$((blocked + 1)); else blocked=0; fi
+              if [ "$blocked" -ge 3 ]; then echo "network policy is effective after ${SECONDS} s"; exit 0; fi
+              sleep 1
+            done
+            echo "node still reachable, or no public HTTPS, after ${WAIT_SECONDS} s"
+            exit 1
+        env:
+          - name: HOST_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+          - name: WAIT_SECONDS
+            value: "60"
+        securityContext: *runner_security
+        resources: # below the smallest runner, so quotas do not change
+          requests:
+            cpu: 50m
+            memory: 32Mi
+            ephemeral-storage: 10Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+            ephemeral-storage: 50Mi
     volumes:
       - name: work
         emptyDir: {} # the playbook adds sizeLimit per repository

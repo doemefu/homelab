@@ -11,20 +11,10 @@
 
 The test runs of `homelab-finance` (`./mvnw -B verify`, JDK 25, SQLite, no Docker, no cluster access) are short, frequent and use GitHub-hosted runners. The owner asked whether they can use the unused capacity of the cluster, possibly as a self-hosted GitHub runner. Several light jobs of `club-assistant` (linters, Python tests, manifest checks) could use it too.
 
-### Capacity (read-only, 2026-12-25 23:55 CET)
+### Capacity (checked 2026-12-25)
 
-| | mba1 | mba2 |
-|---|---|---|
-| Allocatable CPU / memory | 8 / 7.56 GiB | 4 / 7.63 GiB |
-| Requests CPU / memory | 21 % / 27 % | 37 % / 41 % |
-| Limits CPU / memory | 79 % / 110 % | 208 % / 113 % |
-| CPU cores used, 7 days, average / p95 / max | 0.36 / 0.40 / 0.80 | 0.45 / 0.54 / 1.30 |
-| Memory used in GiB, 7 days, average / p95 / max | 3.96 / 4.78 / 5.03 | 3.56 / 4.17 / 4.22 |
-| Root file system free | 289 GiB | 64 GiB |
-
-- mba1 has disk space, but it carries PostgreSQL and is the failover target for the apps of mba2.
-- mba2 has free CPU and memory. Images, `emptyDir` and Longhorn replicas share one file system there. The space problem of `#419` is solved.
-- The kubelets have no memory eviction threshold. Under memory pressure the kernel's OOM killer picks the victim, not Kubernetes.
+- mba2 has room for one large or two small runs next to its other pods, in CPU, memory and disk. Images, `emptyDir` and Longhorn replicas share one file system there; the space problem of `#419` is solved.
+- mba1 carries PostgreSQL and is the failover target for the apps of mba2, so it gets no runner.
 - mba2 reboots about every 5 days (`#367`) and can lose its pod network (`#412`).
 
 ### GitHub facts (official docs, read 2026-12-21)
@@ -60,9 +50,9 @@ GitHub's own controller. A listener waits for jobs and starts one pod per job; t
 The owner decided on 2026-12-25:
 
 1. **Option B, ARC 0.15.1, as standby capacity.** The cluster is there anyway: it is used when needed and idle otherwise (0 runner pods).
-2. **GitHub-hosted runners stay the default in every workflow.** A repository uses the cluster only while its variable `CI_RUNNER` says so.
+2. **GitHub-hosted runners stay the default in every workflow.** The variable `CI_RUNNER` selects the default place for the jobs that carry the expression under "Fallback". It is **not an access control**: any workflow of a registered repository can name the runner directly. Only removing the scale set stops code from running on the cluster.
 3. **Two private repositories, one GitHub App each:** `homelab-finance` first. `club-assistant` is prepared but switched off in the playbook (`enabled: false`) until the first one has passed its pilot. Public repositories stay excluded; the playbook checks this.
-4. **Dependabot pull requests always run on GitHub-hosted runners,** so that an updated third-party dependency does not run on the cluster before somebody has looked at it.
+4. **Dependabot pull requests always run on GitHub-hosted runners,** so that an updated third-party dependency does not run on the cluster before somebody has looked at it. Like the variable, this holds only for jobs that carry the expression.
 
 The hosted usage of the two repositories alone would not justify the component (option A was the recommendation of the draft). The owner accepts that in exchange for the reserve.
 
@@ -84,25 +74,26 @@ The hosted usage of the two repositories alone would not justify the component (
 | Placement | Runner pods on mba2 only; controller and listener on any node except mba2 | mba1 carries the database. If mba2 is off, the fallback applies. The GitHub credential is not on the node that runs repository code |
 | Sizes | `homelab-finance`: 1 pod, limit 3 CPU / 3 GiB / 5 GiB disk. `club-assistant`: up to 2 pods, limit 1 CPU / 1 GiB / 3 GiB disk each | What mba2 can carry, see "Memory". The playbook holds the sizes per repository; everything else of the runner pod is shared |
 | Parallel runs | Per repository enforced twice, by `maxRunners` and a ResourceQuota. Between the repositories by a required pod anti-affinity on the finance runner against runner pods in `ci-club` | A quota works per namespace only, and both repositories together would not fit. The scheduler applies the rule in both directions; the pod that comes second stays `Pending` and its job waits. A steady queue of one repository can delay the other. How ARC handles a pod that is `Pending` for more than a few minutes is not tested; the pilot includes one such case |
-| Priority | PriorityClass `ci-runner`, value -1000, never preempts | The scheduler may displace a run for any other pod. It does not decide who dies when memory runs out |
+| Priority | PriorityClass `ci-runner`, value -1000, never preempts | The scheduler may displace a run for any other pod. It has no effect when memory runs out |
 | Pod security | `restricted` enforced on both namespaces; non-root, no capabilities, no privilege escalation, seccomp `RuntimeDefault`. The runner pod has no service-account token | |
-| Network | No ingress. Egress to cluster DNS and to public addresses on TCP 443. Controller and listener also reach the Kubernetes API | Pods, Services, nodes and the LAN are in the excluded ranges |
+| Network | No ingress. Egress to cluster DNS and to public addresses on TCP 443. Controller and listener also reach the Kubernetes API | Pods, Services, nodes and the LAN are in the excluded ranges. An init container holds the job back until the policy works (see below) |
 | Images | Pinned by digest (controller, listener, runner), charts by version | |
 | Maven cache | No volume. `actions/setup-java` with `cache: maven` keeps working, and GitHub stores the cache | See below |
 
-**Disk budget on mba2:** at most 6 GiB for runner pods (two of `club-assistant`; work directory, container layer, logs) plus about 2 GB for the runner image (451 MB compressed; the unpacked size is an estimate), so about 8.5 GB. Longhorn needs 36.0 GB available to rebuild the PostgreSQL replica (`#419`). Together that is 44.4 GB, rounded up to the gate of 45 GB. The kubelet measures ephemeral storage periodically and then evicts the pod; it is not a file system quota, so a short overshoot is possible. During an image update two images can be present.
+**Disk budget on mba2:** at most 6 GiB for runner pods (two of `club-assistant`; work directory, container layer, logs) plus about 2 GB for the runner image (451 MB compressed; the unpacked size is an estimate), so about 8.5 GB. Longhorn needs 36.0 GB available to rebuild the PostgreSQL replica (`#419`). Together that is 44.4 GB, rounded up to the gate of 45 GB. The kubelet measures ephemeral storage periodically and then evicts the pod; it is not a file system quota, so a short overshoot is possible. The limit counts bytes only, not inodes, and nothing limits the disk throughput, which a run shares with the Longhorn replicas on mba2; the pilot watches the volume latency. During an image update two images can be present.
+
+The disk request is only 100 MiB, the limits stay. Under disk pressure the kubelet first evicts pods that use more than they requested, then goes by priority, so a run is the first to go.
 
 **The GitHub credential is the strongest argument against this component.** The cluster permanently holds, per repository, a key with `Administration` write access to it. The owner accepts this risk.
 
 - **No smaller permission is enough.** Every endpoint that registers a runner on a repository requires `Administration` write ([permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-administration)), and ARC documents the same. The narrow permission `Self-hosted runners` exists only for organizations. Moving a repository into an organization would allow it, but it changes ownership and billing, so it is not proposed here.
 - **If the key leaks,** its holder can add collaborators and deploy keys with write access, and so read and change the code; remove branch protection; register own runners that receive the repository's jobs together with their secrets; make the repository public; or delete it. The key works from anywhere until it is deleted in the App.
-- **What limits this:** one App per repository, so a leak affects one repository; the key is never mounted in a runner pod; controller and listener do not run on the runner's node. The key still sits in the cluster's datastore, unencrypted until `#157`, and so in its backups, and anyone with cluster-admin rights can read it.
+- **What limits this:** one App per repository, so a leak affects one repository; the key is never mounted in a runner pod; controller and listener do not run on the runner's node. The key is stored in the cluster like every other Secret; protection at rest is tracked in `#157`. Cluster-admin and components with cluster-wide Secret access can read it.
 - **The only way to avoid it** is the persistent runner of option C, with its own disadvantages, or option A.
 
-**Memory.** The memory limits on mba2 are overcommitted already without a runner (113 %), and with a runner of 3 GiB they reach about 153 %. What counts is the use: the lowest available memory in the two days before 2026-12-25 was 3.4 GiB, so a run that uses its full 3 GiB leaves about 0.4 GiB in the worst case. That is why there is one finance run or two small ones, never both.
+**Memory.** One finance run or two small ones fit next to the other pods of mba2, both together would not; hence the rule in "Parallel runs".
 
-- **Low request on purpose.** The request is 256 MiB, the limit stays at 3 GiB or 1 GiB. The kernel derives a process's OOM score from its size and from the memory request of its pod: a high request protects. With a request of 3 GiB the runner's base score would be about 607 and that of auth-service about 967, so auth-service would probably be killed before a large CI run. With 256 MiB both have the same base score, and the larger process goes first.
-- **Not a guarantee.** Small runner processes can still outlive other pods. The pilot compares `oom_score` on mba2.
+- **Low request on purpose.** The request is 256 MiB, the limits stay at 3 GiB and 1 GiB. A low request makes a large CI process the preferred victim when the node runs out of memory; the pilot verifies this. It is not a guarantee, because small runner processes can still outlive other pods.
 - **The price:** the scheduler sees only the request, so it may place other pods on mba2 while a run uses its limit.
 - **PriorityClass does not help here.** The OOM killer does not know it.
 
@@ -125,9 +116,9 @@ Not covered: a run with 3 CPUs, and the memory of the runner agent itself. The p
 
 **What the NetworkPolicy cannot do:**
 
-- It knows addresses, not host names. A job can send data to any public HTTPS server, and through DNS lookups.
+- It knows addresses, not host names. A job can send data to any public HTTPS server, and through DNS lookups. It can also resolve internal Service names, but not connect to them.
 - Our own public host names are reachable, as for any internet client.
-- The policy controller programs a new pod shortly after its start, so the first moments are not covered.
+- The policy controller programs a new pod only shortly after its start. The init container `wait-for-network-policy` covers this gap for job code: it probes the kubelet of its own node, which answers a pod until the policy works, and lets the runner start only after three failed probes in a row while public HTTPS works. After 60 seconds without that it fails, and no job code runs. It checks the state at the start of the pod only, not later changes, and it is tested on the cluster only in the pilot.
 - It does not protect against a kernel exploit. A runner pod shares the kernel with the other pods on mba2.
 
 **Maven cache:** a persistent volume would survive between runs, so one run could plant a changed artifact for all later runs, including those of `main`. It would also put many small writes on Longhorn, replicated to a second node. The GitHub cache is separated by branch: a pull request can read the cache of `main` but not write to it. The price is one download per run over the home connection.
@@ -144,7 +135,7 @@ The jobs use
 runs-on: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && vars.CI_RUNNER || 'ubuntu-26.04' }}
 ```
 
-Without the variable every run uses a GitHub-hosted runner. Setting the variable to `homelab-cluster` switches new runs to the cluster, deleting it switches back, without a commit. A pull request opened by Dependabot is always hosted, whatever the variable says; after the merge its code runs like any other. Jobs that need Docker, service containers or `sudo` stay hosted without the switch, because the runner pod has none of them. Runs that are already queued for the cluster have to be cancelled and started again. The switch is manual: somebody has to notice that runs are waiting.
+Without the variable every run uses a GitHub-hosted runner. Setting the variable to `homelab-cluster` switches new runs to the cluster, deleting it switches back, without a commit. A pull request opened by Dependabot is hosted, whatever the variable says; after the merge its code runs like any other. Jobs that need Docker, service containers or `sudo` stay hosted without the switch, because the runner pod has none of them. Runs that are already queued for the cluster have to be cancelled and started again. The switch is manual: somebody has to notice that runs are waiting.
 
 ## Consequences
 

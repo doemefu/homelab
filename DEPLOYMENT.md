@@ -91,6 +91,12 @@ ansible-playbook infra/playbooks/55_club_mcp.yml
 ansible-playbook infra/playbooks/40_platform.yml
 ```
 
+Optional, not part of a full deployment:
+
+| Playbook | Purpose |
+|---|---|
+| `infra/playbooks/56_ci_runner.yml` | Self-hosted CI runner for private repositories; needs its own GitHub Apps first, see "CI runner" |
+
 ### Post-Deployment Setup
 
 ```bash
@@ -4545,7 +4551,9 @@ Decommission: `scale --replicas=0`, delete the club-mcp route from `cf_ingress_b
 
 ### CI runner (optional, standby)
 
-Self-hosted GitHub Actions runners for **private** repositories with Actions Runner Controller (ARC). Decision, limits and reasons: `docs/adr/0006-self-hosted-ci-runner.md`. Tracking: homelab#420. Flux does not manage it; only `infra/playbooks/56_ci_runner.yml` deploys it. GitHub-hosted runners stay the default: a repository uses the cluster only while its variable `CI_RUNNER` is set.
+Self-hosted GitHub Actions runners for **private** repositories with Actions Runner Controller (ARC). Decision, limits and reasons: `docs/adr/0006-self-hosted-ci-runner.md`. Tracking: homelab#420. Flux does not manage it; only `infra/playbooks/56_ci_runner.yml` deploys it. GitHub-hosted runners stay the default: the variable `CI_RUNNER` selects the cluster for the jobs that carry the `runs-on` line below.
+
+**`CI_RUNNER` is not an access control.** It selects the default place, nothing more. Any workflow of a registered repository can name `homelab-cluster` directly, and the rule for Dependabot holds only for jobs that carry the line. To stop code from running on the cluster, uninstall the scale set ("Removal", steps 1 to 3).
 
 | Item | Value |
 |------|-------|
@@ -4563,10 +4571,16 @@ Self-hosted GitHub Actions runners for **private** repositories with Actions Run
 1. **Gates** (Claude, read-only). The memory gate in ADR 0006 has passed. `kubectl -n longhorn-system get nodes.longhorn.io mba2 -o jsonpath='{.status.diskStatus.*.storageAvailable}'` prints at least `45000000000`, and `kubectl -n longhorn-system get volumes.longhorn.io` shows every two-replica volume as `healthy`.
 2. **GitHub App** (owner). GitHub → Settings → Developer settings → GitHub Apps → New GitHub App. Webhook: not active. Repository permissions: `Administration` read and write, `Metadata` read-only, nothing else. "Only on this account". Generate a private key, then install the App on **only** `homelab-finance`. Note the App ID and the installation ID (last part of the installation page's URL).
 3. **SOPS** (owner), three variables: `ci_runner_finance_app_id`, `ci_runner_finance_app_installation_id` (both as quoted strings), `ci_runner_finance_app_private_key` (the whole PEM file as a block). Then delete the downloaded key file.
-4. **Playbook** (owner): `ansible-playbook infra/playbooks/56_ci_runner.yml`. The first run cannot use `--check`, because the namespaces do not exist yet. It stops before it changes anything if a variable is missing or the repository is public. A second run must report `changed=0`.
+4. **Playbook** (owner): `ansible-playbook infra/playbooks/56_ci_runner.yml`. The first run for each repository cannot use `--check`, because its namespaces do not exist yet. It stops before it changes anything if a variable is missing or the repository is public. A second run must report `changed=0`.
 5. **Check** (Claude): `kubectl -n ci-finance-system get pods -o wide` shows the controller and one listener `Running`, not on mba2. The repository's Settings → Actions → Runners page shows the scale set `homelab-cluster`.
 6. **Isolation test** (Claude), see below. Any failure stops the rollout.
-7. **Pilot** (Claude): set `CI_RUNNER`, start one normal run, and compare time, skipped tests and cache restore with a hosted run. While it runs, compare `oom_score` on mba2 (runner processes and auth-service) and check that the pod has the label the anti-affinity uses: `kubectl -n ci-finance get pods -l actions-ephemeral-runner=True`. Afterwards no runner pod is left, and auth-service and PostgreSQL show no restarts.
+7. **Pilot** (Claude): set `CI_RUNNER`, start one normal run, and compare time, skipped tests and cache restore with a hosted run. Check:
+   - the init container: `kubectl -n ci-finance logs <pod> -c wait-for-network-policy` says how long the policy took;
+   - the pod has the label the anti-affinity uses: `kubectl -n ci-finance get pods -l actions-ephemeral-runner=True`;
+   - `oom_score` on mba2, runner processes compared with the other pods, and the latency of the Longhorn volumes during the run;
+   - afterwards no runner pod is left, and auth-service and PostgreSQL show no restarts.
+
+   Two one-time tests with the owner, because they change the cluster: the restart in "Rotating the App key" (does a job start afterwards?), and `readOnlyRootFilesystem: true` for the listener container in `cluster/values/gha-runner-scale-set.yaml` (keep it if the listener runs with it).
 8. **Back to standby** (Claude): delete `CI_RUNNER`; the next run is hosted.
 
 #### Switching between the cluster and GitHub-hosted runners
@@ -4583,6 +4597,23 @@ gh variable delete CI_RUNNER -R doemefu/homelab-finance                       # 
 ```
 
 **When mba2 or the cluster is down:** delete the variable, cancel the queued runs (`gh run list -R doemefu/homelab-finance --status queued`, `gh run cancel <id>`), and start them again (`gh run rerun <id>`; if the run is still sent to the cluster, push a commit instead). A run that was in progress when the node died fails and has to be started again too. Nothing switches automatically, and GitHub cancels a queued job only after 24 hours. `timeout-minutes` does not help here: it limits the running time, not the waiting time.
+
+#### The runner pod does not start (`Init:0/1`, `Init:Error`)
+
+Before the runner starts, the init container `wait-for-network-policy` waits until the network policy works. Normally that takes a few seconds. If it does not succeed within 60 seconds, it fails, ARC deletes the pod and starts a new one, and the job stays queued. No job code has run then. Because ARC removes the failed pod at once, watch it live:
+
+```bash
+kubectl -n ci-finance get pods -w
+kubectl -n ci-finance logs <pod> -c wait-for-network-policy
+```
+
+| Cause | What to do |
+|---|---|
+| The policy is missing | `kubectl -n ci-finance get networkpolicy default`; run playbook 56 again (owner) |
+| The policy controller does not work (part of `k3s-agent` on mba2) | `journalctl -u k3s-agent` on mba2. After a k3s upgrade also check whether pods can still be filtered from their own node, because the probe relies on it |
+| `api.github.com` is not reachable | DNS or the internet connection; the probe needs public HTTPS to work |
+
+Until it is fixed, switch back to GitHub-hosted runners. Never remove the init container to get a run through.
 
 #### mba2 died during a run
 
@@ -4606,27 +4637,32 @@ After the first rollout and after every k3s upgrade, once per registered reposit
 
 ```bash
 POD_IP=$(kubectl -n apps get pod postgresql-0 -o jsonpath='{.status.podIP}')   # a pod on another node (mba1)
-gh workflow run runner-isolation.yml -R doemefu/homelab-finance -f pod_ip="$POD_IP"
+kubectl get pods -A -o wide --field-selector spec.nodeName=mba2                # pick a pod on mba2 that listens on TCP
+gh workflow run runner-isolation.yml -R doemefu/homelab-finance -f pod_ip="$POD_IP" -f mba2_pod=<pod IP>:<port>
 gh run list -R doemefu/homelab-finance --workflow runner-isolation.yml -L 1    # then: gh run view <id> --log
 ```
 
 | Target | Must be |
 |---|---|
-| Kubernetes API (Service and raspi5), SSH and kubelet of the nodes, services on mba1 (192.168.1.66), the router's LAN address | `blocked` |
+| Kubernetes API (Service and raspi5), SSH and kubelet of all three nodes, services on mba1 (192.168.1.66), the router's LAN address | `blocked` |
 | PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP | `blocked` |
+| A pod on mba2 itself, by pod IP (traffic that never leaves the node) | `blocked` |
 | `github.com` on ports 22 and 80 (only 443 is allowed) | `blocked` |
 | The router's public address, looked up during the run, masked and never printed | `blocked` |
 | `github.com`, `api.github.com`, `repo.maven.apache.org` on 443 | `ok` |
 | Service-account token, `sudo` | not there |
 
-`blocked` means any failed connection, so confirm from the LAN first that the targets are up (`kubectl get nodes`, `kubectl -n apps get pods`). The input `pod_ip` is required. **A single `REACHABLE` line, also for the router's public address, means:** delete the variable `CI_RUNNER` and remove the runner. A changed node address has to be changed in both workflow files.
+`blocked` means any failed connection, so confirm from the LAN first that the targets are up (`kubectl get nodes`, `kubectl -n apps get pods`). Both inputs are required. **A single `REACHABLE` line, also for the router's public address, means:** remove the scale set ("Removal", steps 1 to 3). Deleting `CI_RUNNER` alone is not enough. A changed node address has to be changed in both workflow files.
 
 #### Updates
 
 - **Runner image, within 30 days of every runner release.** GitHub sends no jobs to a runner that is too far behind a newer [release](https://github.com/actions/runner/releases). Its sources disagree on the limit (30 or 63 days, ADR 0006), so plan for 30. The weekly workflow `helm-chart-freshness.yml` compares the pinned version with the releases and writes a comment with the date to the issue "Helm chart versions behind upstream (automated)", also when it cannot check. GitHub's own date for a version, once there is one: `gh api repos/doemefu/homelab-finance/actions/runners/deprecations/<version>`. To update: change tag, index digest and comment in `cluster/values/gha-runner-scale-set.yaml` by PR, then run playbook 56 (owner). Dependabot does not watch this image.
-- **ARC charts.** The same weekly workflow reports a newer release. Helm does not update CRDs, so GitHub documents an uninstall and a new install. The playbook refuses an in-place version change. The CRDs are shared, so all registered repositories change together. Steps: delete the variables `CI_RUNNER`, run steps 2 to 5 of "Removal" for every repository, merge the version change (`ci_runner_chart_version` and the controller digest; check that ARC still sets the label `actions-ephemeral-runner` on runner pods), run the playbook, repeat the isolation test.
-- **Rotating the App key:** generate a second key in the App, replace the SOPS variable, run playbook 56, check that the listener is `Running` and a job starts, then delete the old key in the App.
-
+- **ARC charts.** The same weekly workflow reports a newer release. Helm does not update CRDs, so GitHub documents an uninstall and a new install. The playbook refuses an in-place version change. The CRDs are shared, so all installed repositories change together, also those with `enabled: false` that are still installed (`helm list -A | grep gha-runner` shows them). Steps: delete the variables `CI_RUNNER`, run steps 2 to 5 of "Removal" for every one of them, merge the version change (`ci_runner_chart_version` and the controller digest; check that ARC still sets the label `actions-ephemeral-runner` on runner pods), run the playbook, repeat the isolation test.
+- **Rotating the App key** (owner; to be tested once in the pilot). A changed Secret alone may not reach the running listener.
+  1. Generate a second key in the App, replace the SOPS variable, run playbook 56.
+  2. Restart controller and listener while no run is active: `kubectl -n ci-finance-system delete pod --all`.
+  3. `kubectl -n ci-finance-system get pods` shows a **new** listener pod `Running`, and a job starts on the cluster.
+  4. Only then delete the old key in the App.
 - **If the App key may have leaked:** delete the key in the App's settings at once (or uninstall the App from the repository), then check the repository's collaborators, deploy keys, runners, webhooks and branch protection. Whoever had the key could change all of them.
 
 #### Second repository: club-assistant

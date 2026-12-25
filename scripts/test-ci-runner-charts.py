@@ -8,15 +8,20 @@ playbook does. It covers every entry of ci_runner_repositories, also the ones th
 - image, command, securityContext and volume mounts of the shared values file survive the merge;
 - the runner pod has the sizes of its entry, and max_runners pods fill the namespace's ResourceQuota exactly;
 - the anti-affinity names the runner namespace of another entry and the label ARC sets on runner pods;
+- the init container is there, is no larger than the runner, and its script fails closed (it is run here);
+- controller and listener stay off the runner's node, and no Role reaches beyond the entry's two namespaces;
 - the playbook loops over the enabled entries only.
 
-Runs in CI (job "Test CI Runner Charts"). Needs helm 3, kustomize, and a Python with ansible-core (which brings PyYAML).
+Runs in CI (job "Test CI Runner Charts"). Needs helm 3, kustomize, internet access, bash and timeout, and a Python with
+ansible-core (which brings PyYAML).
 Exit: 0 = as expected, 1 = a difference or a failed command.
 """
 
 import json
+import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,6 +33,7 @@ from ansible.template import Templar
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PLAYBOOK = ROOT / "infra/playbooks/56_ci_runner.yml"
+RUNNER_VALUES = ROOT / "cluster/values/gha-runner-scale-set.yaml"
 UNITS = {"": 1, "m": 0.001, "Mi": 2**20, "Gi": 2**30}
 
 init_plugin_loader()
@@ -85,6 +91,29 @@ def quota(item):
     return found["spec"]["hard"]
 
 
+def check_rbac(item, objects):
+    """No cluster-wide rights; every Role is in the entry's namespaces, and only the controller comes from outside."""
+    name = f"{item['name']}: RBAC"
+    namespaces = {item["system_namespace"], item["runner_namespace"]}
+    controller = ("ServiceAccount", "arc-controller", item["system_namespace"])
+    check(f"{name} cluster-wide", [o["metadata"]["name"] for o in objects if o["kind"].startswith("ClusterRole")], [])
+    roles = [o for o in objects if o["kind"] in ("Role", "RoleBinding")]
+    check(f"{name} exists", bool(roles), True)
+    for role in roles:
+        label = f"{name} {role['kind']} {role['metadata']['name']}"
+        check(f"{label} in the entry's namespaces", role["metadata"]["namespace"] in namespaces, True)
+        for entry in role.get("subjects", []):
+            subject = (entry["kind"], entry["name"], entry.get("namespace"))
+            check(f"{label} allows {subject}", subject == controller or subject[2] == item["runner_namespace"], True)
+
+
+def check_off_runner_node(name, pod):
+    """The pod must not be able to run on mba2, where the runner pods are."""
+    terms = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+    rule = {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["mba2"]}
+    check(f"{name}: every node selector term excludes mba2", [rule in t["matchExpressions"] for t in terms], [True])
+
+
 def check_controller(item, objects):
     name = f"{item['name']}: controller"
     values = yaml.safe_load((ROOT / "cluster/values/gha-runner-scale-set-controller.yaml").read_text())
@@ -92,19 +121,27 @@ def check_controller(item, objects):
     container = pod["containers"][0]
     check(f"{name} image tag", container["image"].partition(":")[2], values["image"]["tag"])
     check(f"{name} affinity", pod["affinity"], values["affinity"])
+    check_off_runner_node(name, pod)
     check(f"{name} securityContext", container["securityContext"], values["securityContext"])
     check(f"{name} resources", container["resources"], values["resources"])
     check(f"{name} watches", f"--watch-single-namespace={item['runner_namespace']}" in container["args"], True)
-    check(f"{name} ClusterRoles", [o["metadata"]["name"] for o in objects if o["kind"].startswith("ClusterRole")], [])
 
 
 def check_runner(item, repositories, objects):
     name = item["name"]
-    shared = yaml.safe_load((ROOT / "cluster/values/gha-runner-scale-set.yaml").read_text())["template"]["spec"]
+    values = yaml.safe_load(RUNNER_VALUES.read_text())
+    shared = values["template"]["spec"]
     scale_set = only(objects, "AutoscalingRunnerSet")
     pod = scale_set["spec"]["template"]["spec"]
     check(f"{name}: namespace", scale_set["metadata"]["namespace"], item["runner_namespace"])
     check(f"{name}: maxRunners", scale_set["spec"]["maxRunners"], item["max_runners"])
+    check(f"{name}: GitHub URL", scale_set["spec"]["githubConfigUrl"], f"https://github.com/{item['github_repository']}")
+    check(f"{name}: GitHub Secret", scale_set["spec"]["githubConfigSecret"], "github-app")
+    subjects = [s for o in objects if o["kind"] == "RoleBinding" for s in o["subjects"]]
+    controller = {"kind": "ServiceAccount", "name": "arc-controller", "namespace": item["system_namespace"]}
+    check(f"{name}: the controller's service account is bound", controller in subjects, True)
+    check(f"{name}: listenerTemplate", scale_set["spec"]["listenerTemplate"], values["listenerTemplate"])
+    check_off_runner_node(f"{name}: listener", scale_set["spec"]["listenerTemplate"]["spec"])
     check(f"{name}: number of containers and volumes", (len(pod["containers"]), len(pod["volumes"])), (1, 1))
 
     # Everything of the shared file is still there. Only resources, sizeLimit and affinity are new.
@@ -116,6 +153,15 @@ def check_runner(item, repositories, objects):
     check(f"{name}: image digest", bool(re.search(r":[\d.]+@sha256:[0-9a-f]{64}$", container.get("image", ""))), True)
     for key in ("nodeSelector", "priorityClassName", "securityContext", "automountServiceAccountToken"):
         check(f"{name}: pod {key}", pod.get(key, "missing"), shared[key])
+
+    check(f"{name}: init containers", pod.get("initContainers"), shared["initContainers"])
+    init = shared["initContainers"][0]
+    check(f"{name}: init container image", init["image"], container.get("image"))
+    check(f"{name}: init container securityContext", init["securityContext"], container.get("securityContext"))
+    for kind, amounts in item["resources"].items():
+        for resource, amount in amounts.items():
+            fits = quantity(init["resources"][kind][resource]) <= quantity(amount)
+            check(f"{name}: init container {kind}.{resource} fits into the runner's", fits, True)
 
     check(f"{name}: resources", resources, item["resources"])
     check(f"{name}: volume", pod["volumes"][0], {"name": "work", "emptyDir": {"sizeLimit": item["work_size_limit"]}})
@@ -141,19 +187,41 @@ def check_runner(item, repositories, objects):
     check(f"{name}: affinity", pod.get("affinity"), expected)
 
 
+def check_wait_script():
+    """Run the script of the init container against a free and an open port 10250 on this machine."""
+    init = yaml.safe_load(RUNNER_VALUES.read_text())["template"]["spec"]["initContainers"][0]
+
+    def code(**variables):
+        variables = {"PATH": os.environ["PATH"], "HOST_IP": "127.0.0.1", "WAIT_SECONDS": "15", **variables}
+        return subprocess.run(init["command"] + init["args"], env=variables, timeout=60).returncode
+
+    check("wait script: node blocked, HTTPS works", code(), 0)
+    check("wait script: no HOST_IP", code(HOST_IP=""), 1)
+    check("wait script: no tools", code(PATH="/nonexistent", WAIT_SECONDS="1"), 1)
+    with socket.create_server(("127.0.0.1", 10250)):
+        check("wait script: node reachable", code(WAIT_SECONDS="6"), 1)
+
+
 def main():
     repositories = template(PLAY_VARS["ci_runner_repositories"])
     check("ci_runner_active", template(PLAY_VARS["ci_runner_active"]), [r for r in repositories if r["enabled"]])
     for task in PLAY["tasks"]:
-        if "ci_runner_repositories" in str({k: v for k, v in task.items() if k != "name"}):
-            problems.append(f"task {task['name']!r} uses ci_runner_repositories instead of ci_runner_active")
+        loop = str(task.get("loop"))
+        looped = "ci_runner_active" in loop or "ci_runner_installed.results" in loop
+        check(f"task {task['name']!r} loops over the enabled entries", looped, task["name"] != "Create the PriorityClass")
+        check(f"task {task['name']!r} uses the unfiltered list", "ci_runner_repositories" in str(task), False)
 
     charts = {t["kubernetes.core.helm"]["chart_ref"].rpartition("/")[2]: t
               for t in PLAY["tasks"] if "kubernetes.core.helm" in t}
     for item in repositories:
-        check_controller(item, render(charts["gha-runner-scale-set-controller"], item))
-        check_runner(item, repositories, render(charts["gha-runner-scale-set"], item))
+        controller = render(charts["gha-runner-scale-set-controller"], item)
+        scale_set = render(charts["gha-runner-scale-set"], item)
+        check_controller(item, controller)
+        check_runner(item, repositories, scale_set)
+        check_rbac(item, controller + scale_set)
         print(f"checked {item['name']} (enabled: {item['enabled']})")
+
+    check_wait_script()
 
     for problem in problems:
         print(f"::error::{problem}")

@@ -4,6 +4,7 @@
 Run: python3 -m unittest discover -s scripts/tests
 """
 
+import http.client
 import importlib.util
 import pathlib
 import re
@@ -56,6 +57,8 @@ class GitHubReleasesTest(unittest.TestCase):
         self.assertEqual(outdated, [("actions-runner image", "2.339.1", "2.341.0", "https://github.com/actions/runner")])
         self.assertEqual(errors, [])
         self.assertIn("by 2026-03-02", reminder)
+        # A new issue is created from the report alone, so the date must be in there.
+        self.assertIn("by 2026-03-02", freshness.build_report(outdated, [], [], reminder))
 
     def test_prereleases_and_drafts_do_not_count(self):
         outdated, _, _, reminder = self.check(
@@ -71,15 +74,15 @@ class GitHubReleasesTest(unittest.TestCase):
         self.assertEqual(reminder, "")
 
     def test_failures_are_reported(self):
-        for answer in (urllib.error.URLError("down"), TimeoutError("slow"), {"message": "rate limit"}, [],
-                       [release("other-1")], [{"tag_name": "v3.0.0"}]):
+        for answer in (urllib.error.URLError("down"), TimeoutError("slow"), http.client.IncompleteRead(b""),
+                       {"message": "rate limit"}, [], [release("other-1")], [{"tag_name": "v3.0.0"}]):
             with self.subTest(answer=answer):
                 outdated, current, errors, reminder = self.check(answer)
                 self.assertEqual([row[0] for row in errors], ["actions-runner image"])
                 self.assertEqual(outdated, [])
                 self.assertEqual([row[0] for row in current], ["ARC charts"])
                 self.assertIn("could not be checked", reminder)
-                self.assertNotIn("latest available version", freshness.build_report(outdated, current, errors))
+                self.assertNotIn("latest available version", freshness.build_report(outdated, current, errors, reminder))
 
     def test_pins_are_read_from_the_repository(self):
         for _, _, _, read_pin in freshness.GITHUB_RELEASES:

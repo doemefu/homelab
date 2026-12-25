@@ -85,8 +85,8 @@ jobs:
               --body "$body"
           fi
 
-      # The tracking issue can stay open for months, and editing its body notifies nobody. The runner image has a
-      # deadline, so it also gets a comment.
+      # The report above names the deadline of the runner image. The tracking issue can stay open for months, and editing
+      # its body notifies nobody, so an existing issue also gets a comment.
       - name: Comment when the runner image is behind or could not be checked
         if: steps.check.outputs.runner_reminder != '' && steps.existing.outputs.number != ''
         env:
