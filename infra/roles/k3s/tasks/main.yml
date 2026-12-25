@@ -12,6 +12,38 @@
   check_mode: false
   when: k3s_flannel_backend == 'wireguard-native'
 
+# A changed variable alone must not switch the pod network: nodes with different backends cannot exchange
+# pod traffic. rc 1 = no match (counts as vxlan), rc 2 = no unit yet (new node, nothing to guard). The
+# agent unit has no backend flag; its WireGuard lines show what it was installed for.
+- name: Read the flannel backend of the installed k3s unit
+  ansible.builtin.command:
+    argv:
+      - grep
+      - --only-matching
+      - --extended-regexp
+      - --regexp={{ '--flannel-backend=[a-z-]+' if k3s_role == 'server' else '/modprobe wireguard$' }}
+      - /etc/systemd/system/{{ 'k3s' if k3s_role == 'server' else 'k3s-agent' }}.service
+  register: k3s_flannel_installed
+  changed_when: false
+  failed_when: k3s_flannel_installed.rc not in [0, 1, 2]
+  check_mode: false
+
+- name: Refuse an unconfirmed or partial change of the flannel backend
+  ansible.builtin.assert:
+    that: k3s_flannel_switch_confirmed | bool and ansible_limit is not defined
+    fail_msg: >-
+      This node runs flannel backend {{ k3s_flannel_installed_backend }}, but k3s_flannel_backend is
+      {{ k3s_flannel_backend }}. All nodes must change in one maintenance window: DEPLOYMENT.md "Encrypt pod
+      traffic between nodes (WireGuard)". It needs -e k3s_flannel_switch_confirmed=true and no --limit.
+    quiet: true
+  vars:
+    k3s_flannel_installed_backend: >-
+      {{ (k3s_flannel_installed.stdout | regex_replace('^--flannel-backend=', '')
+          | regex_replace('^/modprobe wireguard$', 'wireguard-native')) or 'vxlan' }}
+  when:
+    - k3s_flannel_installed.rc != 2
+    - k3s_flannel_installed_backend != k3s_flannel_backend
+
 - name: K3s installierte Version prüfen
   ansible.builtin.command: /usr/local/bin/k3s --version
   register: k3s_installed_version

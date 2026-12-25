@@ -420,6 +420,15 @@ class OverlayCheckTest(unittest.TestCase):
         self.assertEqual(self.node.check(), 0)
         self.assertEqual(self.node.metric("up"), 0)
 
+    def test_19d_unreachable_route_without_the_device_is_down(self):
+        self.use_wireguard()
+        self.node.device = False
+        real = self.node.routes
+        # What the k3s units leave in place while flannel-wg is missing: no "dev" in the output.
+        self.node.routes = lambda: real() + [{"type": "unreachable", "dst": "10.42.0.0/16", "metric": 9999}]
+        self.assertEqual(self.node.check(), 0)
+        self.assertEqual(self.node.metric("up"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

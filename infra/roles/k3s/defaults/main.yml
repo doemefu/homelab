@@ -16,6 +16,12 @@ k3s_data_dir: /var/lib/rancher/k3s
 # traffic, so switch all of them in one window (DEPLOYMENT.md "Encrypt pod traffic between nodes
 # (WireGuard)").
 k3s_flannel_backend: vxlan
+# Set to true only in the maintenance window (-e). The role refuses to change the backend of an installed
+# node without it.
+k3s_flannel_switch_confirmed: false
+# Pod network of the cluster (k3s default). Same value as hardening_k3s_pod_cidr (roles cannot read each
+# other's defaults). Used only with wireguard-native.
+k3s_pod_cidr: "10.42.0.0/16"
 # k3s_token: muss in infra/inventory/group_vars/secrets.yml gesetzt sein
 # The join token is written to this root-only file and passed with --token-file, so it no
 # longer sits in the world-readable systemd units (homelab#156).
