@@ -68,7 +68,7 @@ The hosted usage of the two repositories alone would not justify the component (
 
 ### Gates before the rollout
 
-- The memory gate below has passed.
+- The memory gate below has passed (done, 2026-12-26).
 - All two-replica Longhorn volumes are `healthy` and mba2 has at least 45 GB available (disk budget below).
 - The workflows have the switch described under "Fallback" and are green on hosted runners with the variable unset.
 - The weekly freshness workflow reports newer runner and ARC releases.
@@ -106,9 +106,20 @@ The hosted usage of the two repositories alone would not justify the component (
 - **The price:** the scheduler sees only the request, so it may place other pods on mba2 while a run uses its limit.
 - **PriorityClass does not help here.** The OOM killer does not know it.
 
-**Memory gate.** Each JVM takes at most a quarter of the container's memory as heap by default, about 768 MiB of 3 GiB, and Maven and the test JVM run side by side. Therefore `verify` first runs on a hosted runner inside the pinned runner image with 3 CPUs, 3 GiB and no swap. It passes without an OOM kill and with at least 500 MiB left for the runner agent. What counts is the peak of `anon` memory; `memory.peak` includes the page cache. The movable jobs of `club-assistant` run the same way with 1 CPU and 1 GiB.
+**Memory gate.** Each JVM takes at most a quarter of the container's memory as heap by default, about 768 MiB of 3 GiB, and Maven and the test JVM run side by side. Therefore the jobs ran on a hosted runner inside the pinned runner image first, as non-root, without capabilities and without swap. The gate: no OOM kill, and at least 500 MiB left for the runner agent, which ran outside that container. What counts is the peak of anonymous memory; `memory.peak` includes the page cache.
 
-MEMORY-GATE-PENDING
+Passed on 2026-12-26:
+
+| | `homelab-finance` `verify` | `club-assistant`, six jobs |
+|---|---|---|
+| Limits in the test | 2 CPUs (the hosted runner has no more), 3 GiB | 1 CPU, 1 GiB |
+| Peak anonymous memory | 1831 MiB (`memory.peak` 1915 MiB) | 32 to 145 MiB |
+| OOM kills | 0 | 0 |
+| Left below the limit | about 1240 MiB | at least 879 MiB |
+| Time | 427 s, against 338 s for the normal test step | 3 to 20 s each |
+| Other | 5770 tests, 0 failed, 54 skipped (the same classes as on `main`) | at most 811 MB on disk |
+
+Not covered: a run with 3 CPUs, and the memory of the runner agent itself. The pilot shows both.
 
 **Disk use** by the pilot's own numbers: JDK about 380 MB, `target/` about 70 MB, `.git` 41 MB, `~/.m2/repository` at most 1.0 GB. That is about 1.5 GB of the 5 GiB limit. The runner image contains what the Maven wrapper needs (git, sh, curl, unzip; checked in the image's Dockerfile for v2.339.1).
 

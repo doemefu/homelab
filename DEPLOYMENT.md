@@ -4619,7 +4619,7 @@ gh run list -R doemefu/homelab-finance --workflow runner-isolation.yml -L 1    #
 | `github.com`, `api.github.com`, `repo.maven.apache.org` on 443 | `ok` |
 | Service-account token, `sudo` | not there |
 
-`blocked` means any failed connection, so first make sure that the targets are up (`kubectl get nodes`, `kubectl -n apps get pods`). **A single `REACHABLE` line, also for the router's public address, means:** delete the variable `CI_RUNNER` and remove the runner. A changed node address has to be changed in both workflow files.
+`blocked` means any failed connection, so confirm from the LAN first that the targets are up (`kubectl get nodes`, `kubectl -n apps get pods`). The input `pod_ip` is required. **A single `REACHABLE` line, also for the router's public address, means:** delete the variable `CI_RUNNER` and remove the runner. A changed node address has to be changed in both workflow files.
 
 #### Updates
 
