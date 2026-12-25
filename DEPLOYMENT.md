@@ -368,7 +368,7 @@ volumes_detached() {
     -o custom-columns='PVC:.status.kubernetesStatus.pvcName,STATE:.status.state')
   if [ $? -ne 0 ] || [ -z "$out" ]; then echo "NO ANSWER: this is not a pass"; return 1; fi
   echo "$out"
-  if echo "$out" | awk '$2 != "detached" {bad = 1} END {exit !bad}'; then echo "WAIT: not all detached"; return 1; fi
+  if ! echo "$out" | awk '$2 != "detached" {bad = 1} END {exit bad}'; then echo "WAIT: not all detached"; return 1; fi
   echo "GATE OPEN: all volumes detached"
 }
 
@@ -380,6 +380,14 @@ stop_workloads() {
   kc -n monitoring scale deploy/kube-prometheus-stack-grafana sts/victoria-logs --replicas=0
   kc -n apps scale deploy/n8n deploy/open-webui deploy/mosquitto sts/influxdb2 --replicas=0
   kc -n apps scale sts/postgresql --replicas=0
+  for ip in $MACS; do echo "$ip self-heal timer: $(ssh "ansible@$ip" "systemctl is-active homelab-overlay-check.timer")"; done
+}
+
+# Not part of start_workloads: the self-heal must stay off in the rollback without Ansible.
+start_timers() {
+  for ip in $MACS; do
+    ssh "ansible@$ip" "sudo systemctl start homelab-overlay-check.timer; sudo systemctl start homelab-scheduled-reboot.timer"
+  done   # "not found" for homelab-scheduled-reboot.timer is fine (#367)
 }
 
 start_workloads() {   # PostgreSQL first
@@ -465,21 +473,22 @@ handlers `Reload systemd` and `Restart k3s`.
 **2. Stop the timers and the workloads with a volume.** The outage starts here.
 
 ```bash
-stop_workloads
+stop_workloads        # the last two lines must both say: inactive
 volumes_detached      # repeat until it prints GATE OPEN
 ```
 
-**No step 3 without `GATE OPEN`.** Not open after 5 minutes, or any other reason to stop here: nothing is
+**No step 3 without `GATE OPEN` and `inactive` on both MacBooks.** Any other or no answer for a timer: stop it on
+that node by hand and check again. Gate not open after 5 minutes, or any other reason to stop here: nothing is
 switched yet, the pod network still works. Go back like this:
 
 ```bash
 start_workloads
-for ip in $MACS; do ssh "ansible@$ip" "sudo systemctl start homelab-overlay-check.timer; sudo systemctl start homelab-scheduled-reboot.timer"; done
-# "not found" for homelab-scheduled-reboot.timer is fine (#367)
+start_timers
 ```
 
-Then revert the pull request of step 1, pull, and run `10_base.yml --tags hardening` (closes 51820). For a volume
-that does not detach, see "Stale engines after an iscsid restart (#362)".
+Then set `k3s_flannel_backend` back to `vxlan` with a pull request, merge, pull, and run
+`10_base.yml --tags hardening` (closes 51820). For a volume that does not detach, see
+"Stale engines after an iscsid restart (#362)".
 
 **3. Switch k3s:** raspi5 first, then the agents one at a time, in one run.
 
@@ -500,7 +509,8 @@ the old configuration would look for `flannel.1` and restart `k3s-agent`.
 ansible-playbook infra/playbooks/10_base.yml --tags overlay_check
 ```
 
-**5. Reboot raspi5,** then wait for the API. If it does not come back within 10 minutes, use its screen.
+**5. Reboot raspi5,** then wait for the API. If it does not come back within 10 minutes, use its screen
+and read "API does not answer" under "Rollback".
 
 ```bash
 ssh ansible@192.168.1.61 "sudo systemctl reboot"
@@ -580,10 +590,13 @@ after the last reboot. The data is not touched. It takes about as long as steps 
 way back in step 2 instead. The order is the same for a finished switch and for one that stopped half way:
 
 1. **Stop everything:** `stop_workloads`, then `volumes_detached` until `GATE OPEN`. Always, also when the
-   workloads are still stopped: it changes nothing then, and the self-heal timer runs again since step 4.
+   workloads are still stopped: it changes nothing then, and the self-heal timer runs again since step 4. Both
+   timers must be `inactive`. No answer from the API: see "API does not answer" below.
 2. **Open both ports,** while the variable still says WireGuard. This changes nothing before step 9:
    `ansible-playbook infra/playbooks/10_base.yml --tags hardening -e '{"hardening_flannel_keep_vxlan_port": true}'`
-3. Revert the pull request of step 1 and pull. Do not run `--tags hardening` yet: it would close 51820.
+3. Set `k3s_flannel_backend` back to `vxlan` with a pull request. After step 9, also remove
+   `hardening_flannel_keep_vxlan_port: false` in it. Merge and pull. Do not run
+   `--tags hardening` yet: it would close 51820.
 4. **Switch back:** `ansible-playbook infra/playbooks/20_k3s.yml -e k3s_flannel_switch_confirmed=true`, no `--limit`.
    Nodes that were never switched report no change. `backends` shows `vxlan` for every node.
 5. Steps 4, 5 and 6 above: self-heal, raspi5, MacBooks. The reboots also remove the `unreachable` route;
@@ -592,8 +605,8 @@ way back in step 2 instead. The order is the same for a finished switch and for 
 7. Step 8. The outage ends here.
 8. `ansible-playbook infra/playbooks/10_base.yml --tags hardening` closes 51820.
 
-**Without Ansible.** Only with all volumes `detached`. If the API does not answer and workloads may still run,
-get k3s on raspi5 running first (`journalctl -u k3s`).
+**Without Ansible.** Only with all volumes `detached`. If the API does not answer, start with "API does not
+answer" below.
 
 1. `stop_workloads`, then `volumes_detached` until `GATE OPEN`.
 2. If 8472 is already closed (step 9), open it on every node:
@@ -616,9 +629,41 @@ get k3s on raspi5 running first (`journalctl -u k3s`).
 
 5. Reboot both MacBooks. `backends` shows `vxlan` for every node.
 6. Step 7 ("Before" column), then step 8.
-7. When Ansible works again: revert the pull request of step 1, pull, then run `20_k3s.yml` and
-   `10_base.yml --tags hardening,overlay_check`. This restores the managed units and starts the self-heal
-   again. Until the revert, the guard stops `20_k3s.yml`.
+7. When Ansible works again: set `k3s_flannel_backend` back to `vxlan` with a pull request (step 3 of the
+   rollback above), merge and pull, then run `20_k3s.yml` and `10_base.yml --tags hardening,overlay_check`. This
+   restores the managed units and starts the self-heal again. Until then, the guard stops `20_k3s.yml`.
+
+**API does not answer.** `volumes_detached` needs the API, so it cannot open the gate. Look at raspi5 first:
+
+```bash
+ssh ansible@192.168.1.61 "systemctl is-active k3s; ip -br a show flannel-wg; sudo journalctl -u k3s -n 50 --no-pager"
+```
+
+- **(a) `GATE OPEN` was printed in step 2, and no workload was started since.** The gate still holds: nothing can
+  attach a volume while the API is down. Continue with "Without Ansible", step 2.
+- **(b) Workloads may be running.** Use this only if the log shows that k3s fails because of flannel or
+  WireGuard. For any other cause, for example the datastore, repair k3s first; the backend does not help.
+  1. On raspi5, run the `sed` of "Without Ansible", step 4, then
+     `sudo systemctl daemon-reload && sudo systemctl restart k3s`. **No reboot yet.** The API should come back,
+     with raspi5 on VXLAN and the MacBooks still on WireGuard.
+  2. `stop_workloads`, then `volumes_detached` until `GATE OPEN`. Do not restart `k3s-agent` before that: the
+     pod network between the two MacBooks still works.
+  3. Continue with "Without Ansible", step 2. Run step 4 there as well, now with the reboot.
+- **(c) The playbook of step 3 or of the rollback died before its handler,** and no workload was started since
+  `GATE OPEN`. On raspi5: `sudo systemctl daemon-reload && sudo systemctl restart k3s`. Then repeat the same
+  playbook command. If k3s still does not start, continue as in (a).
+
+Case (b) is the one exception to the rule "volumes detached or pod network works". What stays at risk:
+
+- raspi5 has no working pod network from the failure until the end of the rollback. Volumes attached on
+  raspi5 without a replica there already get I/O errors, and replicas on raspi5 are already dropped. The
+  restart does not repair this. New data is only in the replicas on the MacBooks until the rebuild.
+- If `flannel-wg` still exists on raspi5, its pod network may still work, and the restart ends it with volumes
+  attached. Try to repair k3s without a restart first.
+- The gate may not open, because parts of Longhorn on raspi5 and on the MacBooks cannot reach each other. After
+  10 minutes check `kc get pods -A -o wide`. If the pods of all stopped workloads are gone, the databases are
+  shut down; continue, and expect Longhorn to repair volumes afterwards. If one is still there, the reboots
+  are like a power cut for it: then rely on the backup from before the window, or on a newer one.
 
 ##### What changes in daily operation
 
@@ -626,15 +671,17 @@ get k3s on raspi5 running first (`journalctl -u k3s`).
   k3s stops; `flannel.1` stays. Containers keep running but reach no other node until k3s is back. After 8 s
   Longhorn drops the replicas it cannot reach and rebuilds them later; a volume with no local replica gets I/O
   errors.
-  - **Planned** (upgrade, changed flag): first stop the workloads whose volume or replica depends on that node
-    (step 2). For raspi5 also expect errors on public hostnames.
+  - **Planned** (upgrade, changed flag): first `stop_workloads` and wait for `GATE OPEN` (step 2). Afterwards the
+    Longhorn gate and `start_workloads` (step 8), then `start_timers`. For raspi5 also expect errors on public
+    hostnames.
   - **Unplanned:** a crash or a restart loop has the same effect, without that preparation. A stalled datastore
     can cause one ("k3s datastore (kine/SQLite) maintenance"), so a healthy compaction lag is a condition for
     the switch, and its alerts matter more afterwards.
 - **While `flannel-wg` is missing,** the `unreachable` route of the k3s units should reject packets for pods on
   other nodes. Without it they would follow the default route to the router, unencrypted. Step 7 tests this.
-- **Offline compaction** keeps k3s on raspi5 down for up to 22 minutes: use a window with step 2 and step 8
-  around it. The cloudflared replica on raspi5 cannot reach the other nodes during that time.
+- **Offline compaction** keeps k3s on raspi5 down for up to 22 minutes: use a window with step 2 before
+  and step 8 plus `start_timers` after it. The cloudflared replica on raspi5
+  cannot reach the other nodes during that time.
 - **USB adapter drops (#412):** `flannel-wg` is not tied to the adapter, so it should survive them (from the
   flannel source, not tested here). The self-heal reports a missing device or route, but not a peer that
   does not answer.
