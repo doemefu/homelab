@@ -29,7 +29,7 @@
     # `max_runners` and `resources` must fit the ResourceQuota in cluster/ci-runner/<name>/. ephemeral-storage covers the
     # work directory, container layer and logs; the kubelet measures it periodically and evicts the pod. The image comes
     # on top. The requests for memory and disk are low on purpose, so that a large run is the first to go when the node
-    # runs short (ADR 0006, "Memory" and "Disk").
+    # runs short (ADR 0006, "Memory" and "Disk budget on mba2").
     # `anti_affinity_namespace` (optional): never on one node together with a runner pod of that namespace. One side is
     # enough, the scheduler applies it in both directions.
     ci_runner_repositories:

@@ -4575,7 +4575,7 @@ Self-hosted GitHub Actions runners for **private** repositories with Actions Run
 5. **Check** (Claude): `kubectl -n ci-finance-system get pods -o wide` shows the controller and one listener `Running`, not on mba2. The repository's Settings → Actions → Runners page shows the scale set `homelab-cluster`.
 6. **Isolation test** (Claude), see below. Any failure stops the rollout.
 7. **Pilot** (Claude): set `CI_RUNNER`, start one normal run, and compare time, skipped tests and cache restore with a hosted run. Check:
-   - the init container: `kubectl -n ci-finance logs <pod> -c wait-for-network-policy` says how long the policy took;
+   - the init container: `kubectl -n ci-finance logs <pod> -c wait-for-network-policy` says how long the policy took and whether the node and the API were reachable before (`no` only means that the policy was faster than the first probe);
    - the pod has the label the anti-affinity uses: `kubectl -n ci-finance get pods -l actions-ephemeral-runner=True`;
    - `oom_score` on mba2, runner processes compared with the other pods, and the latency of the Longhorn volumes during the run;
    - afterwards no runner pod is left, and auth-service and PostgreSQL show no restarts.
@@ -4585,7 +4585,7 @@ Self-hosted GitHub Actions runners for **private** repositories with Actions Run
 
 #### Switching between the cluster and GitHub-hosted runners
 
-The jobs must contain the line below. Without the variable they use GitHub-hosted runners, and pull requests from Dependabot are always hosted.
+The jobs must contain the line below. Without the variable they use GitHub-hosted runners, and in these jobs, pull requests from Dependabot are always hosted.
 
 ```yaml
 runs-on: ${{ github.event.pull_request.user.login != 'dependabot[bot]' && vars.CI_RUNNER || 'ubuntu-26.04' }}
@@ -4600,7 +4600,16 @@ gh variable delete CI_RUNNER -R doemefu/homelab-finance                       # 
 
 #### The runner pod does not start (`Init:0/1`, `Init:Error`)
 
-Before the runner starts, the init container `wait-for-network-policy` waits until the network policy works. Normally that takes a few seconds. If it does not succeed within 60 seconds, it fails, ARC deletes the pod and starts a new one, and the job stays queued. No job code has run then. Because ARC removes the failed pod at once, watch it live:
+Before the runner starts, the init container `wait-for-network-policy` waits until the network policy works. Normally that takes a few seconds. If it does not succeed within 60 seconds, it fails, ARC deletes the pod and starts a new one, and the job stays queued. No job code has run then.
+
+ARC 0.15.1 does not give up (read in its source, not yet seen on the cluster): it starts the pod again after 5, 10, 20, 40 and 80 seconds. After the sixth failure it deletes the `EphemeralRunner` object, and a new one starts over while a job waits. So nothing has to be deleted here; once the cause is fixed, the next attempt works. The phase `Failed` has another cause: the Kubernetes API refused the pod (invalid or forbidden, except for an exceeded quota, which ARC retries). Such an object stays and keeps its place, which for `homelab-finance` is the only one. After fixing the cause, the owner deletes it:
+
+```bash
+kubectl -n ci-finance get ephemeralrunners
+kubectl -n ci-finance delete ephemeralrunner <name>     # owner, only in phase Failed
+```
+
+Because ARC removes the failed pod at once, watch it live:
 
 ```bash
 kubectl -n ci-finance get pods -w
@@ -4610,7 +4619,7 @@ kubectl -n ci-finance logs <pod> -c wait-for-network-policy
 | Cause | What to do |
 |---|---|
 | The policy is missing | `kubectl -n ci-finance get networkpolicy default`; run playbook 56 again (owner) |
-| The policy controller does not work (part of `k3s-agent` on mba2) | `journalctl -u k3s-agent` on mba2. After a k3s upgrade also check whether pods can still be filtered from their own node, because the probe relies on it |
+| The policy controller does not work (part of `k3s-agent` on mba2) | `journalctl -u k3s-agent` on mba2. After a k3s upgrade also check whether pods can still be filtered from their own node, because the probe relies on it. The log line `reachable at least once` shows which target still answers |
 | `api.github.com` is not reachable | DNS or the internet connection; the probe needs public HTTPS to work |
 
 Until it is fixed, switch back to GitHub-hosted runners. Never remove the init container to get a run through.
@@ -4637,15 +4646,17 @@ After the first rollout and after every k3s upgrade, once per registered reposit
 
 ```bash
 POD_IP=$(kubectl -n apps get pod postgresql-0 -o jsonpath='{.status.podIP}')   # a pod on another node (mba1)
-kubectl get pods -A -o wide --field-selector spec.nodeName=mba2                # pick a pod on mba2 that listens on TCP
-gh workflow run runner-isolation.yml -R doemefu/homelab-finance -f pod_ip="$POD_IP" -f mba2_pod=<pod IP>:<port>
+MBA2_POD=$(kubectl -n longhorn-system get pod -l app=longhorn-manager --field-selector spec.nodeName=mba2 -o jsonpath='{.items[0].status.podIP}'):9500
+gh workflow run runner-isolation.yml -R doemefu/homelab-finance -f pod_ip="$POD_IP" -f mba2_pod="$MBA2_POD"
 gh run list -R doemefu/homelab-finance --workflow runner-isolation.yml -L 1    # then: gh run view <id> --log
 ```
+
+`longhorn-manager` is the target on mba2 because it always runs there and no NetworkPolicy protects it. A pod with its own ingress policy (auth-service, data-service, coroot-node-agent, fluent-bit, victoria-logs) prints `blocked` even if the runner's policy does not work.
 
 | Target | Must be |
 |---|---|
 | Kubernetes API (Service and raspi5), SSH and kubelet of all three nodes, services on mba1 (192.168.1.66), the router's LAN address | `blocked` |
-| PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP | `blocked` |
+| PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP. auth-service alone proves nothing, because it has its own ingress policy; PostgreSQL has none | `blocked` |
 | A pod on mba2 itself, by pod IP (traffic that never leaves the node) | `blocked` |
 | `github.com` on ports 22 and 80 (only 443 is allowed) | `blocked` |
 | The router's public address, looked up during the run, masked and never printed | `blocked` |

@@ -46,6 +46,7 @@
     src: "{{ hardening_lan_subnet }}"
     delete: true
 
+# The CI runner's init container wait-for-network-policy relies on this rule (cluster/values/gha-runner-scale-set.yaml).
 - name: UFW — Pod CIDR freigeben (k3s cross-node Traffic)
   community.general.ufw:
     rule: allow

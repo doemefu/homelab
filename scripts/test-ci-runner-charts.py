@@ -24,6 +24,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import tempfile
 
 import yaml
@@ -92,7 +93,7 @@ def quota(item):
 
 
 def check_rbac(item, objects):
-    """No cluster-wide rights; every Role is in the entry's namespaces, and only the controller comes from outside."""
+    """No cluster-wide rights; every Role is in the entry's namespaces, and only the controller gets rights."""
     name = f"{item['name']}: RBAC"
     namespaces = {item["system_namespace"], item["runner_namespace"]}
     controller = ("ServiceAccount", "arc-controller", item["system_namespace"])
@@ -102,9 +103,10 @@ def check_rbac(item, objects):
     for role in roles:
         label = f"{name} {role['kind']} {role['metadata']['name']}"
         check(f"{label} in the entry's namespaces", role["metadata"]["namespace"] in namespaces, True)
-        for entry in role.get("subjects", []):
-            subject = (entry["kind"], entry["name"], entry.get("namespace"))
-            check(f"{label} allows {subject}", subject == controller or subject[2] == item["runner_namespace"], True)
+        if role["kind"] == "RoleBinding":
+            check(f"{label} roleRef", role["roleRef"]["kind"], "Role")
+            subjects = [(s["kind"], s["name"], s.get("namespace")) for s in role["subjects"]]
+            check(f"{label} subjects", subjects, [controller])
 
 
 def check_off_runner_node(name, pod):
@@ -188,18 +190,32 @@ def check_runner(item, repositories, objects):
 
 
 def check_wait_script():
-    """Run the script of the init container against a free and an open port 10250 on this machine."""
+    """Run the script of the init container against free and open ports on this machine."""
     init = yaml.safe_load(RUNNER_VALUES.read_text())["template"]["spec"]["initContainers"][0]
+    node, api = ("127.0.0.1", 10250), ("127.0.0.1", 10251)
 
-    def code(**variables):
-        variables = {"PATH": os.environ["PATH"], "HOST_IP": "127.0.0.1", "WAIT_SECONDS": "15", **variables}
-        return subprocess.run(init["command"] + init["args"], env=variables, timeout=60).returncode
+    def run(name, expected_code, reached=None, **variables):
+        variables = {"PATH": os.environ["PATH"], "HOST_IP": node[0], "API_IP": api[0], "API_PORT": str(api[1]),
+                     "WAIT_SECONDS": "15", **variables}
+        result = subprocess.run(init["command"] + init["args"], env=variables, timeout=60, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        check(f"wait script, {name}: exit code", result.returncode, expected_code)
+        if reached:
+            check(f"wait script, {name}: log", f"reachable at least once: {reached}\n" in result.stdout, True)
 
-    check("wait script: node blocked, HTTPS works", code(), 0)
-    check("wait script: no HOST_IP", code(HOST_IP=""), 1)
-    check("wait script: no tools", code(PATH="/nonexistent", WAIT_SECONDS="1"), 1)
-    with socket.create_server(("127.0.0.1", 10250)):
-        check("wait script: node reachable", code(WAIT_SECONDS="6"), 1)
+    run("both blocked, HTTPS works", 0, "node=no api=no")
+    run("no HOST_IP", 1, HOST_IP="")
+    run("no API_IP", 1, API_IP="")
+    run("no tools", 1, PATH="/nonexistent", WAIT_SECONDS="1")
+    with socket.create_server(node):
+        run("only the node reachable", 1, "node=yes api=no", WAIT_SECONDS="6")
+    with socket.create_server(api):
+        run("only the API reachable", 1, "node=no api=yes", WAIT_SECONDS="6")
+    # The policy starts to work later: both targets answer at first and are closed after three seconds.
+    with socket.create_server(node) as first, socket.create_server(api) as second:
+        for server in (first, second):
+            threading.Timer(3, server.close).start()
+        run("blocked after three seconds", 0, "node=yes api=yes", WAIT_SECONDS="30")
 
 
 def main():
