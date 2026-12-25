@@ -1511,7 +1511,7 @@ RSA key generated per session, JWKS served by pytest-httpserver, tokens minted w
 |---|---|
 | No token | 401, `WWW-Authenticate` contains `resource_metadata="https://mcp.furchert.ch/.well-known/oauth-protected-resource/mcp"` and `scope="mail:read calendar:read"` (once), and no `error` or `error_description` (D92) |
 | No token, request with `MCP-Protocol-Version: 2025-11-25` (the unauthenticated probe seen live) | 401 with the same challenge |
-| Malformed `Authorization` values (empty bearer, lowercase scheme, extra spaces, non-base64 segments, a large token below the HTTP server's header limit) | 401 with the challenge, never 400 or 500; `error="invalid_token"` only when the value starts with `Bearer `, compared case-insensitively (D92) |
+| Malformed `Authorization` values (empty bearer, lowercase scheme, extra spaces, non-base64 segments, a large token below the HTTP server's header limit) | 401 with the challenge, never 400 or 500; a value that starts with `Bearer ` (compared case-insensitively) gets `error="invalid_token"`, any other value no `error` (D92) |
 | Token so large that the headers exceed the HTTP server's limit | 400 from the HTTP server or 401 with the challenge, depending on how the request arrives; never 2xx (D53) |
 | Metadata at `/.well-known/oauth-protected-resource/mcp` | 200, body as in §4.3 (`scopes_supported` = both scopes) |
 | Root metadata path `/.well-known/oauth-protected-resource` | 404 |
