@@ -53,7 +53,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 - **Distribution**: k3s v1.32.13+k3s1, containerd 2.1.5 (lightweight, embedded SQLite datastore on the single control plane, ServiceLB)
 - **Ingress**: Traefik (with Cloudflare Tunnel)
 - **TLS**: cert-manager v1.17.1 with Let's Encrypt (DNS-01 challenge via Cloudflare)
-- **CNI**: Flannel (VXLAN overlay)
+- **CNI**: Flannel (VXLAN overlay; WireGuard can be selected with `k3s_flannel_backend`, see [DEPLOYMENT.md](DEPLOYMENT.md#encrypt-pod-traffic-between-nodes-wireguard))
 
 ### Storage
 - **Primary**: Longhorn v1.7.2 (distributed block storage, RF=2, default StorageClass)

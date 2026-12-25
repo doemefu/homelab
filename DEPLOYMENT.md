@@ -167,7 +167,9 @@ For a minor upgrade, start with the gates in "Platform Upgrade Train (#285)" bel
 Patch upgrades within one minor are done in place, without draining: `k3s.service` and
 `k3s-agent.service` use `KillMode=process`, so containers keep running while k3s restarts. Draining
 would move the single-replica RWO workloads (postgresql-0, influxdb2-0, mosquitto, n8n, open-webui)
-between nodes for no benefit.
+between nodes for no benefit. This holds for the default pod network (VXLAN). With WireGuard, a k3s restart
+interrupts the pod network of that node: read "What changes in daily operation" under "Encrypt pod traffic
+between nodes (WireGuard)" first.
 
 1. Read the [k3s release notes](https://github.com/k3s-io/k3s/releases) of every release in between,
    especially the embedded component table (kine, containerd, Traefik chart, CoreDNS) — e.g. the
@@ -303,6 +305,405 @@ profile in `warn` and `audit` mode. Nothing is enforced yet.
   (and the `enforce-version` in the live check) with the next k3s minor upgrade.
 - **Rollback:** a revert does not remove labels, because the playbooks patch namespaces with a merge.
   Run `kubectl label ns apps platform monitoring pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
+
+#### Encrypt pod traffic between nodes (WireGuard)
+
+**Never rehearsed here, neither the switch nor the rollback. Owner only,** in a maintenance window.
+
+flannel connects the pods of different nodes. `k3s_flannel_backend` in `infra/inventory/group_vars/all.yml`
+selects how, for the roles `k3s`, `hardening` and `mac_tweaks`:
+
+| | `vxlan` (default) | `wireguard-native` |
+|---|---|---|
+| Pod traffic on the LAN | not encrypted | encrypted |
+| Device, routes | `flannel.1`, one route per other node | `flannel-wg`, one route `10.42.0.0/16`; an `unreachable` route behind it |
+| Port (LAN only) | 8472/udp | 51820/udp |
+| Pod MTU on a 1500 LAN | 1450 | 1420 |
+| Node annotation `backend-type` | `vxlan` | `wireguard` |
+
+It covers all traffic between pods on different nodes and from a node to a pod on another node. It does not
+cover traffic between node addresses. Each node creates its key at start in `/run/flannel/wgkey` and
+publishes the public half as a node annotation. There is no secret to manage; a reboot creates a new key.
+
+**Why all nodes at once.** Only the server has the flag; an agent reads the backend from the server when it
+starts. A WireGuard node ignores VXLAN nodes and the other way round, so there is no pod traffic between
+switched and unswitched nodes. The k3s docs have no procedure for VXLAN to WireGuard. For the former
+`wireguard` and `ipsec` backends they said: change the server, then reboot all nodes, servers first, with a
+short downtime. This runbook does the same; the reboots also give every pod the new MTU.
+
+**Guard.** The `k3s` role compares the backend of the installed unit with the variable. If they differ, it
+stops before any change, unless the run has `-e k3s_flannel_switch_confirmed=true` and no `--limit`. So an
+ordinary `20_k3s.yml` run cannot switch by accident, and no run can switch only one node.
+
+**Leftover device.** flannel does not delete `flannel.1` when k3s stops. Its routes are more specific than
+the WireGuard route, so pods would keep working over VXLAN, unencrypted. The k3s units therefore delete
+`flannel.1` before every start while WireGuard is selected. Step 7 proves the result.
+
+**Outage.** Expect 20 to 40 minutes without the apps and the public hostnames, from step 2 to step 8. This is
+an estimate, not a measurement: stop and detach 3 to 5 minutes, playbook 5 to 10, three reboots 5 to 10,
+start of the databases and apps 5 to 10. Book 2 hours, so that a rollback fits in.
+
+- **Longhorn:** replicas are written over the pod network, and an engine drops a replica after 8 s without
+  an answer (`engine-replica-timeout`). A volume without a replica on its own node would get I/O errors. So
+  every workload with a volume is stopped first, until all volumes are `detached`.
+- **PostgreSQL** is one of them: a clean shutdown, no database during the window.
+- **Cloudflare Tunnel:** cloudflared stays connected to Cloudflare but cannot reach services on other nodes;
+  public hostnames answer with errors. raspi5 also carries `ssh.furchert.ch`. **Do this only on the home
+  network**, with a keyboard and screen for raspi5 at hand, never through the tunnel.
+
+##### Helpers
+
+Type `bash` first, in a checkout of `main` (the playbooks read `group_vars` from that checkout), then paste
+this block. All later steps need it, in the same shell.
+
+```bash
+MACS="192.168.1.66 192.168.1.16"
+ALL="192.168.1.61 $MACS"
+kc() { kubectl --request-timeout=20s "$@"; }
+
+# The gate before every step that interrupts the pod network. Only "GATE OPEN" is a pass.
+volumes_detached() {
+  local out
+  out=$(kc -n longhorn-system get volumes.longhorn.io --no-headers \
+    -o custom-columns='PVC:.status.kubernetesStatus.pvcName,STATE:.status.state')
+  if [ $? -ne 0 ] || [ -z "$out" ]; then echo "NO ANSWER: this is not a pass"; return 1; fi
+  echo "$out"
+  if ! echo "$out" | awk '$2 != "detached" {bad = 1} END {exit bad}'; then echo "WAIT: not all detached"; return 1; fi
+  echo "GATE OPEN: all volumes detached"
+}
+
+stop_workloads() {
+  for ip in $MACS; do
+    ssh "ansible@$ip" "sudo systemctl stop homelab-overlay-check.timer; sudo systemctl stop homelab-scheduled-reboot.timer"
+  done   # "not loaded" for homelab-scheduled-reboot.timer is fine (#367)
+  kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":0}}'
+  kc -n monitoring scale deploy/kube-prometheus-stack-grafana sts/victoria-logs --replicas=0
+  kc -n apps scale deploy/n8n deploy/open-webui deploy/mosquitto sts/influxdb2 --replicas=0
+  kc -n apps scale sts/postgresql --replicas=0
+  for ip in $MACS; do echo "$ip self-heal timer: $(ssh "ansible@$ip" "systemctl is-active homelab-overlay-check.timer")"; done
+}
+
+# Not part of start_workloads: the self-heal must stay off in the rollback without Ansible.
+start_timers() {
+  for ip in $MACS; do
+    ssh "ansible@$ip" "sudo systemctl start homelab-overlay-check.timer; sudo systemctl start homelab-scheduled-reboot.timer"
+  done   # "not found" for homelab-scheduled-reboot.timer is fine (#367)
+}
+
+start_workloads() {   # PostgreSQL first
+  kc -n apps scale sts/postgresql --replicas=1 && kubectl -n apps rollout status sts/postgresql --timeout=10m || return 1
+  kc -n apps scale deploy/n8n deploy/open-webui deploy/mosquitto sts/influxdb2 --replicas=1
+  kc -n monitoring scale deploy/kube-prometheus-stack-grafana sts/victoria-logs --replicas=1
+  kc -n monitoring patch prometheus kube-prometheus-stack-prometheus --type merge -p '{"spec":{"replicas":1}}'
+}
+
+backends() { kc get nodes -o custom-columns='NAME:.metadata.name,BACKEND:.metadata.annotations.flannel\.alpha\.coreos\.com/backend-type'; }
+
+# Sends a marker over plain HTTP to the longhorn-manager pods of the other nodes and records what
+# leaves the LAN adapter meanwhile. The recording is deleted again.
+overlay_probe() {
+  local ip=$1 mark="overlay-probe-$RANDOM$RANDOM" pods
+  pods=$(kc -n longhorn-system get pods -l app=longhorn-manager \
+    -o jsonpath='{range .items[*]}{.status.hostIP} {.status.podIP}{"\n"}{end}' | awk -v ip="$ip" '$1 != ip {print $2}' | xargs)
+  if [ -z "$pods" ]; then echo "NO PODS FOUND: this is not a result"; return 1; fi
+  ssh "ansible@$ip" "MARK=$mark PODS='$pods' bash -s" <<'EOF'
+nic=$(ip route show default | awk '{print $5; exit}'); dir=$(mktemp -d); f=$dir/overlay.pcap
+sudo timeout 25 tcpdump -ni "$nic" -s0 -U -w - 'udp port 8472 or udp port 51820 or net 10.42.0.0/16' > "$f" 2>/dev/null &
+sleep 3
+for p in $PODS; do curl -s -o /dev/null -m 5 -w "$p: HTTP %{http_code}\n" "http://$p:9500/$MARK"; done
+wait
+[ -s "$f" ] || echo "NO RECORDING: this is not a result"
+count() { tcpdump -nr "$f" "$1" 2>/dev/null | wc -l; }
+echo "packets on 8472: $(count 'udp port 8472')"
+echo "packets on 51820: $(count 'udp port 51820')"
+echo "pod packets outside the tunnel: $(count 'net 10.42.0.0/16')"
+echo "marker in clear text: $(grep -ac "$MARK" "$f")"
+rm -rf "$dir"
+EOF
+}
+```
+
+##### Before the window
+
+- [ ] "Common gate (every hop)", steps 1 and 2, and "Gate: k3s" → Before, from "Platform Upgrade Train (#285)":
+      healthy cluster, backups, no stale engine. No other change today, merge nothing during the window. The
+      reboot slots of the MacBooks (06:10, 07:40) are not in the window.
+- [ ] k3s did not restart by itself in the last weeks, and the kine compaction lag is healthy ("Early warning:
+      `K3sDatastoreLarge` (#150)"). With WireGuard every k3s restart costs the pod network, see "What changes
+      in daily operation".
+- [ ] `ansible-playbook infra/playbooks/20_k3s.yml --check` reports `changed=0` on all nodes **before** the
+      variable is changed. If not, roll that out first, on another day. Exception: while the graceful shutdown
+      is not live on the MacBooks (#367), add `-e '{"k3s_graceful_shutdown_enabled": false}'` to every
+      `20_k3s.yml` command here.
+- [ ] Every installed kernel has the module (a reboot may start a newer one), `tcpdump` exists, the MTU is
+      1500 and nothing uses port 51820. Read-only:
+
+  ```bash
+  for ip in $ALL; do echo "== $ip"; ssh "ansible@$ip" 'bash -s' <<'EOF'
+  echo "running $(uname -r)"
+  for d in /lib/modules/*/; do k=$(basename "$d"); echo "$k: $(modinfo -k "$k" -F filename wireguard 2>&1)"; done
+  command -v tcpdump || echo "tcpdump is MISSING"
+  echo "MTU $(cat "/sys/class/net/$(ip route show default | awk '{print $5; exit}')/mtu")"
+  echo "sockets on 51820: $(sudo ss -Hlun 'sport = :51820' </dev/null | wc -l)"
+  EOF
+  done
+  ```
+
+  A `not found` for a kernel that can boot = no switch.
+- [ ] `for ip in $ALL; do echo "== $ip"; overlay_probe "$ip"; done` matches the "Before" column in step 7. This
+      proves that the test can see unencrypted traffic.
+
+##### Switch
+
+**1. Select WireGuard and open the port.** Set `k3s_flannel_backend: wireguard-native` in
+`infra/inventory/group_vars/all.yml` with a pull request, merge it at the start of the window and pull. Until
+step 4 run only the playbook commands listed here.
+
+```bash
+ansible all -m ansible.builtin.debug -a var=k3s_flannel_backend            # wireguard-native on every node
+ansible-playbook infra/playbooks/10_base.yml --tags hardening --check --diff
+ansible-playbook infra/playbooks/10_base.yml --tags hardening
+for ip in $ALL; do ssh "ansible@$ip" "sudo ufw status | grep -E '8472|51820'"; done   # both, LAN only
+ansible-playbook infra/playbooks/20_k3s.yml --check -e k3s_flannel_switch_confirmed=true
+```
+
+The dry run passes the module check on every node and reports as changed only the systemd unit task and the
+handlers `Reload systemd` and `Restart k3s`.
+
+**2. Stop the timers and the workloads with a volume.** The outage starts here.
+
+```bash
+stop_workloads        # the last two lines must both say: inactive
+volumes_detached      # repeat until it prints GATE OPEN
+```
+
+**No step 3 without `GATE OPEN` and `inactive` on both MacBooks.** Any other or no answer for a timer: stop it on
+that node by hand and check again. Gate not open after 5 minutes, or any other reason to stop here: nothing is
+switched yet, the pod network still works. Go back like this:
+
+```bash
+start_workloads
+start_timers
+```
+
+Then set `k3s_flannel_backend` back to `vxlan` with a pull request, merge, pull, and run
+`10_base.yml --tags hardening` (closes 51820). For a volume that does not detach, see
+"Stale engines after an iscsid restart (#362)".
+
+**3. Switch k3s:** raspi5 first, then the agents one at a time, in one run.
+
+```bash
+ansible-playbook infra/playbooks/20_k3s.yml -e k3s_flannel_switch_confirmed=true
+backends
+```
+
+Every node shows `wireguard`. If raspi5 still shows `vxlan` (a run that died before its handler):
+`sudo systemctl daemon-reload && sudo systemctl restart k3s` there first, then the same with `k3s-agent` on
+both MacBooks. If only an agent shows `vxlan`, restart only `k3s-agent` there. If the run stopped half way, fix
+the cause and run the same command again, or go to "Rollback". Do not start any workload in between.
+
+**4. Point the self-heal to the new device.** This also starts its timer again. Do it before the reboots:
+the old configuration would look for `flannel.1` and restart `k3s-agent`.
+
+```bash
+ansible-playbook infra/playbooks/10_base.yml --tags overlay_check
+```
+
+**5. Reboot raspi5,** then wait for the API. If it does not come back within 10 minutes, use its screen
+and read "API does not answer" under "Rollback".
+
+```bash
+ssh ansible@192.168.1.61 "sudo systemctl reboot"
+sleep 60; until kc get --raw /readyz >/dev/null 2>&1; do sleep 5; done; kc get nodes
+```
+
+**6. Reboot both MacBooks.** All volumes are detached, so both may go at the same time.
+
+```bash
+for ip in $MACS; do ssh "ansible@$ip" "sudo systemctl reboot"; done
+sleep 90; kubectl wait --for=condition=Ready node --all --timeout=10m
+kc get pods -A -o wide | grep -v -E 'Running|Completed'
+```
+
+**7. Verify the pod network and the encryption,** before any database starts.
+
+```bash
+for ip in $ALL; do echo "== $ip"; ssh "ansible@$ip" 'bash -s' <<'EOF'
+ip -br a show flannel-wg; ip route show dev flannel-wg          # device with 10.42.x.0/32; 10.42.0.0/16
+ip route show type unreachable                                  # unreachable 10.42.0.0/16 metric 9999
+ip link show flannel.1 2>&1                                     # must be: does not exist
+grep MTU /run/flannel/subnet.env                                # FLANNEL_MTU=1420
+ip -o link show type veth | grep -o 'mtu [0-9]*' | sort | uniq -c   # only 1420
+EOF
+done
+for ip in $ALL; do echo "== $ip"; overlay_probe "$ip"; done
+```
+
+| | Before (VXLAN) | After (WireGuard) | k3s stopped (WireGuard) |
+|---|---|---|---|
+| Each pod | an HTTP status, for example 404 | the same | `000` |
+| Packets on 8472 | more than 0 | **0** | **0** |
+| Packets on 51820 | 0 | more than 0 | 0, or a few from other nodes |
+| Pod packets outside the tunnel | 0 | **0** | **0** |
+| Marker in clear text | 1 or more | **0** | **0** |
+
+All rows must match on all three nodes. `000` in the second column means no connection to that node. The test
+proves something only if the pods answered and the same test showed the marker before the switch.
+
+The last column tests the `unreachable` route, which is **untested** so far: with k3s stopped, packets for
+other nodes must be rejected on the node, not sent to the router. On mba2 only, while no workload runs:
+
+```bash
+ssh ansible@192.168.1.16 "sudo systemctl stop k3s-agent; ip -br a show flannel-wg 2>&1; ip route show type unreachable"
+overlay_probe 192.168.1.16                                # last column
+ssh ansible@192.168.1.16 "sudo systemctl start k3s-agent"
+sleep 30; overlay_probe 192.168.1.16                      # second column again
+```
+
+If only this last test fails, the switch itself is good: note it in the issue, and avoid k3s stops until it is fixed.
+
+**8. Start the workloads.** First the Longhorn gate: the `grep` prints nothing, and every Longhorn node is
+`True` in all three columns.
+
+```bash
+kc -n longhorn-system get pods | grep -v -E 'Running|Completed|^NAME'
+kc -n longhorn-system get nodes.longhorn.io               # READY, ALLOWSCHEDULING, SCHEDULABLE
+start_workloads
+kc get pods -A | grep -v -E 'Running|Completed'           # empty after about 5 to 10 minutes
+kc -n longhorn-system get volumes.longhorn.io             # all attached, healthy
+```
+
+Then: log in at `furchert.ch/dashboard`, open Grafana and n8n, `ssh raspi5` through the tunnel from a phone
+hotspot, and `cat /var/lib/node_exporter/textfile_collector/homelab_overlay.prom` on both MacBooks
+(`homelab_overlay_up 1`). A pod that still crash-loops because it started without its database: delete the
+pod. Re-run the NetworkPolicy checks named in "Upgrade Procedure", step 8. If the scheduled reboot is
+installed, `systemctl list-timers homelab-scheduled-reboot.timer` shows it again after the reboot. Second
+runs of `20_k3s.yml --check` and `10_base.yml --tags hardening,overlay_check --check` report `changed=0`.
+
+**9. At least a week later: close 8472.** Set `hardening_flannel_keep_vxlan_port: false` next to
+`k3s_flannel_backend`, merge, then run `10_base.yml --tags hardening`.
+
+##### Rollback
+
+**When:** step 3 cannot be completed, a node has no pod traffic, or `overlay_probe` does not match, 15 minutes
+after the last reboot. The data is not touched. It takes about as long as steps 2 to 8. Before step 3, use the
+way back in step 2 instead. The order is the same for a finished switch and for one that stopped half way:
+
+1. **Stop everything:** `stop_workloads`, then `volumes_detached` until `GATE OPEN`. Always, also when the
+   workloads are still stopped: it changes nothing then, and the self-heal timer runs again since step 4. Both
+   timers must be `inactive`. No answer from the API: see "API does not answer" below. Not open after
+   10 minutes: use the check "The gate stays closed for 10 minutes" at its end.
+2. **Open both ports,** while the variable still says WireGuard. This changes nothing before step 9:
+   `ansible-playbook infra/playbooks/10_base.yml --tags hardening -e '{"hardening_flannel_keep_vxlan_port": true}'`
+3. Set `k3s_flannel_backend` back to `vxlan` with a pull request. After step 9, also remove
+   `hardening_flannel_keep_vxlan_port: false` in it. Merge and pull. Do not run
+   `--tags hardening` yet: it would close 51820.
+4. **Switch back:** `ansible-playbook infra/playbooks/20_k3s.yml -e k3s_flannel_switch_confirmed=true`, no `--limit`.
+   Nodes that were never switched report no change. `backends` shows `vxlan` for every node.
+5. Steps 4, 5 and 6 above: self-heal, raspi5, MacBooks. The reboots also remove the `unreachable` route;
+   until then it does no harm, because the VXLAN routes are more specific.
+6. Step 7: the "Before" column applies; `flannel.1` has one route per other node and `flannel-wg` does not exist.
+7. Step 8. The outage ends here.
+8. `ansible-playbook infra/playbooks/10_base.yml --tags hardening` closes 51820.
+
+**Without Ansible.** Only with all volumes `detached`. If the API does not answer, start with "API does not
+answer" below.
+
+1. `stop_workloads`, then `volumes_detached` until `GATE OPEN`.
+2. If 8472 is already closed (step 9), open it on every node:
+   `sudo ufw allow proto udp from 192.168.1.0/24 to any port 8472`
+3. On both MacBooks. Nothing restarts yet. The self-heal must stay off, because it still looks for `flannel-wg`:
+
+   ```bash
+   sudo systemctl disable --now homelab-overlay-check.timer
+   sudo sed -i -e '/modprobe wireguard$/d' -e '/ip route replace unreachable/d' -e '/ip link delete flannel.1$/d' /etc/systemd/system/k3s-agent.service
+   sudo systemctl daemon-reload
+   ```
+
+4. On raspi5, then wait until it is `Ready`:
+
+   ```bash
+   sudo sed -i -e 's/--flannel-backend=wireguard-native/--flannel-backend=vxlan/' -e '/modprobe wireguard$/d' \
+     -e '/ip route replace unreachable/d' -e '/ip link delete flannel.1$/d' /etc/systemd/system/k3s.service
+   sudo systemctl daemon-reload && sudo systemctl reboot
+   ```
+
+5. Reboot both MacBooks. `backends` shows `vxlan` for every node.
+6. Step 7 ("Before" column), then step 8.
+7. When Ansible works again: set `k3s_flannel_backend` back to `vxlan` with a pull request (step 3 of the
+   rollback above), merge and pull, then run `20_k3s.yml` and `10_base.yml --tags hardening,overlay_check`. This
+   restores the managed units and starts the self-heal again. Until then, the guard stops `20_k3s.yml`.
+
+**API does not answer.** `volumes_detached` needs the API, so it cannot open the gate. Look at raspi5 first:
+
+```bash
+ssh ansible@192.168.1.61 "systemctl is-active k3s; ip -br a show flannel-wg; sudo journalctl -u k3s -n 50 --no-pager"
+```
+
+- **(a) `GATE OPEN` was printed in step 2, and no workload was started since.** The gate still holds: nothing can
+  attach a volume while the API is down. Continue with "Without Ansible", step 2.
+- **(b) Workloads may be running.** Use this only if the log shows that k3s fails because of flannel or
+  WireGuard. For any other cause, for example the datastore, repair k3s first; the backend does not help.
+  1. On raspi5, run the `sed` of "Without Ansible", step 4, then
+     `sudo systemctl daemon-reload && sudo systemctl restart k3s`. **No reboot yet.** The API should come back,
+     with raspi5 on VXLAN and the MacBooks still on WireGuard.
+  2. `stop_workloads`, then `volumes_detached` until `GATE OPEN`. Do not restart `k3s-agent` before that: the
+     pod network between the two MacBooks still works.
+  3. Continue with "Without Ansible", step 2. Run step 4 there as well, now with the reboot.
+- **(c) The playbook of step 3 or of the rollback died before its handler,** and no workload was started since
+  `GATE OPEN`. On raspi5: `sudo systemctl daemon-reload && sudo systemctl restart k3s`. Then repeat the same
+  playbook command. If k3s still does not start, continue as in (a).
+
+Case (b) is the one exception to the rule "volumes detached or pod network works". What stays at risk:
+
+- raspi5 has no working pod network from the failure until the end of the rollback. Volumes attached on
+  raspi5 without a replica there already get I/O errors, and replicas on raspi5 are already dropped. The
+  restart does not repair this. New data is only in the replicas on the MacBooks until the rebuild.
+- If `flannel-wg` still exists on raspi5, its pod network may still work, and the restart ends it with volumes
+  attached. Try to repair k3s without a restart first.
+- The gate may not open, because parts of Longhorn on raspi5 and on the MacBooks cannot reach each other. After
+  10 minutes use the check below, and expect Longhorn to repair volumes afterwards.
+
+**The gate stays closed for 10 minutes.** Check that the databases are really shut down. The pod list is not
+enough: Longhorn may force-delete pods of a node that counted as down (#408), and their containers can still run.
+
+1. All three nodes are `Ready` (`kc get nodes`).
+2. On every node, `sudo k3s crictl ps` shows no container of a stopped workload.
+3. If one still runs, stop it cleanly with `sudo k3s crictl stop --timeout 60 <container id>` and check again.
+4. Continue only when none is left. If a container cannot be stopped, the reboots are like a power cut for it:
+   then rely on the backup from before the window, or on a newer one.
+
+##### What changes in daily operation
+
+- **Every k3s stop or restart now interrupts the pod network of that node.** flannel removes `flannel-wg` when
+  k3s stops; `flannel.1` stays. Containers keep running but reach no other node until k3s is back. After 8 s
+  Longhorn drops the replicas it cannot reach and rebuilds them later; a volume with no local replica gets I/O
+  errors.
+  - **Planned** (upgrade, changed flag): first `stop_workloads` and wait for `GATE OPEN` (step 2). Afterwards the
+    Longhorn gate and `start_workloads` (step 8), then `start_timers`. For raspi5 also expect errors on public
+    hostnames.
+  - **Unplanned:** a crash or a restart loop has the same effect, without that preparation. A stalled datastore
+    can cause one ("k3s datastore (kine/SQLite) maintenance"), so a healthy compaction lag is a condition for
+    the switch, and its alerts matter more afterwards.
+- **While `flannel-wg` is missing,** the `unreachable` route of the k3s units should reject packets for pods on
+  other nodes. Without it they would follow the default route to the router, unencrypted. Step 7 tests this.
+- **Offline compaction** keeps k3s on raspi5 down for up to 22 minutes: use a window with step 2 before
+  and step 8 plus `start_timers` after it. The cloudflared replica on raspi5
+  cannot reach the other nodes during that time.
+- **USB adapter drops (#412):** `flannel-wg` is not tied to the adapter, so it should survive them (from the
+  flannel source, not tested here). The self-heal reports a missing device or route, but not a peer that
+  does not answer.
+- **CPU:** encryption costs CPU on every node, most visible on raspi5 during Longhorn rebuilds. Watch the
+  node dashboards for the first days.
+- **A new or returning node** needs the WireGuard module and `10_base.yml --tags hardening` before it joins.
+
+Sources, for the pinned k3s v1.32.13+k3s1 (flannel v0.28.0): [k3s network
+options](https://docs.k3s.io/networking/basic-network-options), [k3s
+requirements](https://docs.k3s.io/installation/requirements#networking), [backend change procedure
+(2025 version of the page)](https://github.com/k3s-io/docs/blob/72100bcf78/docs/networking/basic-network-options.md),
+[flannel backends](https://github.com/flannel-io/flannel/blob/v0.28.0/Documentation/backends.md), flannel
+source [`pkg/backend/wireguard`](https://github.com/flannel-io/flannel/tree/v0.28.0/pkg/backend/wireguard) and
+[`pkg/backend/vxlan`](https://github.com/flannel-io/flannel/tree/v0.28.0/pkg/backend/vxlan).
 
 #### k3s datastore (kine/SQLite) maintenance
 
@@ -466,7 +867,8 @@ ANSIBLE_SSH_ARGS="-F $HOME/.ssh/homelab-offlan.conf -o ControlMaster=auto -o Con
 
 The first run restarts k3s on raspi5 (~30-60s control-plane blip while the apiserver picks up the
 new flags; containers and public endpoints are unaffected — `k3s.service` ships with
-`KillMode=process`). Subsequent runs are idempotent: the drop-in is already gone and the
+`KillMode=process`; with WireGuard they are affected, see "What changes in daily operation" under "Encrypt
+pod traffic between nodes (WireGuard)"). Subsequent runs are idempotent: the drop-in is already gone and the
 templated unit is already up to date, so neither task reports `changed` and k3s is not restarted
 again.
 
@@ -505,7 +907,8 @@ kine only compacts through its own running process, which is exactly what's stop
 **API downtime:** the Kubernetes API is unavailable for the whole stop-to-start window.
 Containers keep running throughout (`k3s.service` ships with `KillMode=process`) and public
 endpoints (Traefik, Cloudflare Tunnel) stay up — only `kubectl`, controllers, and Flux
-reconciliation are affected.
+reconciliation are affected. With WireGuard as the pod network this is different: raspi5 has no pod network
+during that time (see "Encrypt pod traffic between nodes (WireGuard)").
 
 **Measured on 2026-09-23** (raspi5, 21:54-22:16 CEST): `state.db` 5.02 GB / 1,488,774 rows →
 29.5 MB / 2,334 rows. The compaction step itself took 11 minutes (661s, 30 batches); total API
@@ -5448,7 +5851,8 @@ the next playbook run would upgrade again.
   more than 5 minutes loses its pods to other nodes.
 - **After:** all nodes on the new version; `helm history traefik-crd -n kube-system` ends with `deployed`
   and the Traefik CRDs exist (on the last hop an old job removed four of them, #139); on each MacBook
-  `ip -br a show flannel.1` and `ip route show dev flannel.1` show the device and one route per other node.
+  `ip -br a | grep flannel` and `ip route | grep flannel` show the device and one route per other node (with
+  WireGuard: `flannel-wg` and one route for `10.42.0.0/16`).
 - **Way back:** only the binary within one minor ("Rollback" in that section). Across a minor also the
   datastore ([k3s docs](https://docs.k3s.io/upgrades/roll-back)); never rehearsed here: stop `k3s-agent` on
   both MacBooks, put the old binary on all three nodes, restore the noted snapshot on raspi5 ("Full
@@ -5762,19 +6166,21 @@ not). The role's cleanup branch removes `/etc/watchdog.conf` and
 ### Pod network lost on a MacBook node (#412)
 
 **Symptom:** pods on mba1 or mba2 cannot reach pods on other nodes (timeouts, DNS errors), but the node
-stays `Ready` and SSH works. On the node, `ip -br a show flannel.1` reports no such device, or
-`ip route show dev flannel.1` is empty.
+stays `Ready` and SSH works. On the node, `ip -br a | grep flannel` or `ip route | grep flannel` shows nothing.
+The device is `flannel.1`, or `flannel-wg` when `k3s_flannel_backend` is `wireguard-native`.
 
 **Cause:** the USB Ethernet adapter dropped off the bus for a moment. The kernel then removes flannel's
 VXLAN device, and flannel inside k3s v1.32.13 does not create it again. The k3s versions with the fix
 are in the upgrade procedure above and in the comments of
 [#412](https://github.com/doemefu/homelab/issues/412).
 
-**Manual fix** (running containers keep running):
+**Manual fix** (running containers keep running; with WireGuard, a restart of a node whose pod network still
+works interrupts it, see "What changes in daily operation" under "Encrypt pod traffic between nodes
+(WireGuard)"):
 
 ```bash
 ssh ansible@<mba-ip> "sudo systemctl restart k3s-agent"
-ssh ansible@<mba-ip> "ip -br a show flannel.1; ip route show dev flannel.1"   # device UP, one route per other node
+ssh ansible@<mba-ip> "ip -br a | grep flannel; ip route | grep flannel"   # device UP; flannel.1: one route per other node, flannel-wg: 10.42.0.0/16
 ```
 
 **Self-heal** (`mac_tweaks` role, `files/homelab-overlay-check.py`): `homelab-overlay-check.timer` runs
@@ -5825,7 +6231,7 @@ auth-service runs there, no login works during that time:
 
 ```bash
 kubectl get pods -A -o wide --field-selector spec.nodeName=mba2   # what the drill interrupts
-ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"
+ssh ansible@192.168.1.16 "sudo ip link delete flannel.1"   # with WireGuard: flannel-wg
 # after 3 to 5 minutes: one restart in the log, homelab_overlay_up back to 1, NodeOverlayHealed in Discord
 ```
 

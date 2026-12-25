@@ -41,7 +41,7 @@ Dieses Repository ist die **vollständige Infrastructure-as-Code Grundlage** fü
 
 **Netzwerk-Voraussetzungen:**
 - Statische IPs oder DHCP-Reservierungen für alle Nodes (k3s erfordert stabile IPs)
-- Intern offene Ports: `6443` (k3s API), `10250` (kubelet), `8472/UDP` (Flannel VXLAN), `2379-2380` (etcd), `9500-9502` (Longhorn)
+- Intern offene Ports: `6443` (k3s API), `10250` (kubelet), `8472/UDP` (Flannel VXLAN; mit `k3s_flannel_backend: wireguard-native` `51820/UDP`), `2379-2380` (etcd), `9500-9502` (Longhorn)
 
 ---
 

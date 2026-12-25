@@ -24,8 +24,8 @@ tests:
               summary: mba2 has lost the pod network and the self-heal did not restore it
               description: >-
                 Pods on mba2 cannot reach pods on other nodes; the node is still Ready, so
-                Kubernetes keeps scheduling there. Check on the node: `ip -br a show flannel.1; ip route
-                show dev flannel.1` and `journalctl -u homelab-overlay-check -n 20`. Fix: `sudo systemctl
+                Kubernetes keeps scheduling there. Check on the node: `ip -br a | grep flannel; ip route |
+                grep flannel` and `journalctl -u homelab-overlay-check -n 20`. Fix: `sudo systemctl
                 restart k3s-agent`. Runbook in DEPLOYMENT.md "Pod network lost on a MacBook node (#412)".
   # A 5-minute dip that the self-heal repairs: never fires.
   - interval: 1m
