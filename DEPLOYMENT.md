@@ -591,7 +591,8 @@ way back in step 2 instead. The order is the same for a finished switch and for 
 
 1. **Stop everything:** `stop_workloads`, then `volumes_detached` until `GATE OPEN`. Always, also when the
    workloads are still stopped: it changes nothing then, and the self-heal timer runs again since step 4. Both
-   timers must be `inactive`. No answer from the API: see "API does not answer" below.
+   timers must be `inactive`. No answer from the API: see "API does not answer" below. Not open after
+   10 minutes: use the check "The gate stays closed for 10 minutes" at its end.
 2. **Open both ports,** while the variable still says WireGuard. This changes nothing before step 9:
    `ansible-playbook infra/playbooks/10_base.yml --tags hardening -e '{"hardening_flannel_keep_vxlan_port": true}'`
 3. Set `k3s_flannel_backend` back to `vxlan` with a pull request. After step 9, also remove
@@ -661,9 +662,16 @@ Case (b) is the one exception to the rule "volumes detached or pod network works
 - If `flannel-wg` still exists on raspi5, its pod network may still work, and the restart ends it with volumes
   attached. Try to repair k3s without a restart first.
 - The gate may not open, because parts of Longhorn on raspi5 and on the MacBooks cannot reach each other. After
-  10 minutes check `kc get pods -A -o wide`. If the pods of all stopped workloads are gone, the databases are
-  shut down; continue, and expect Longhorn to repair volumes afterwards. If one is still there, the reboots
-  are like a power cut for it: then rely on the backup from before the window, or on a newer one.
+  10 minutes use the check below, and expect Longhorn to repair volumes afterwards.
+
+**The gate stays closed for 10 minutes.** Check that the databases are really shut down. The pod list is not
+enough: Longhorn may force-delete pods of a node that counted as down (#408), and their containers can still run.
+
+1. All three nodes are `Ready` (`kc get nodes`).
+2. On every node, `sudo k3s crictl ps` shows no container of a stopped workload.
+3. If one still runs, stop it cleanly with `sudo k3s crictl stop --timeout 60 <container id>` and check again.
+4. Continue only when none is left. If a container cannot be stopped, the reboots are like a power cut for it:
+   then rely on the backup from before the window, or on a newer one.
 
 ##### What changes in daily operation
 
