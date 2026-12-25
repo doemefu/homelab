@@ -66,9 +66,12 @@ data:
       # off mistral-small onto the pinned flagship until a later Anthropic switch. Also
       # retires the last club-* `-latest` reference (G2). Budget raised 1.5 -> 10 for the
       # Drive-corpus classification seed (~3,724 docs); L8 red-team suites re-run after.
+      # 2026-12-22 (Dominic): mistral-large-2512 retires 2027-04-30 -> named successor Mistral Large 4.
+      # Always reasons; reasoning_effort stays UNSET (provider default high): LiteLLM v1.108.33 lists only none/high
+      # for this model and the provider rejects none.
       - model_name: club-classify
         litellm_params:
-          model: mistral/mistral-large-2512
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_API_KEY
           max_budget: 10
           budget_duration: 30d
@@ -78,7 +81,7 @@ data:
       # club-extract must not silently drift under a provider-managed alias.
       - model_name: club-extract
         litellm_params:
-          model: mistral/mistral-large-2512
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_API_KEY
           max_budget: 12
           budget_duration: 30d
@@ -93,38 +96,32 @@ data:
         litellm_params:
           model: mistral/mistral-ocr-4-1
           api_key: os.environ/MISTRAL_API_KEY
-          max_budget: 2
+          max_budget: 15  # 2026-12-22 (Dominic): one-time scan backlog, about 13 USD at most; back to 5 after 30 days
           budget_duration: 30d
 
-      # M4 (2026-10-06, D-M4; club_assist worklog 20261006-001500-m4-model-routing-q4-18db), TEMPORARY budget raise (F3): one Evaluate-all is 60 rows
-      # (45 scenario + 15 ladder). club-draft carries the v1.1 baseline AND the v1.2 A/B arm A in one 30d window
-      # (about 25 USD); club-draft-long carries arm B and the drafting gate. Restored to 5 / 3 in the club-draft
-      # 3.8 Flash commit, when the A/B is over.
-      # 2026-10-13 (Dominic): gemini-3.5-flash is deprecated (Google auto-routes it to 3.6 Flash) -> newest pinned
-      # Flash, gemini-3.8-flash; A/B gate waived by Dominic. Budgets stay raised until the M1b eval series is done.
+      # 2026-12-24: both draft routes move from Gemini 3.8 Flash to Mistral Large 4 (see club-classify). Budgets back from
+      # the temporary 35 / 11 of the October evaluation series; 15 leaves room for an evaluation run in the same 30 days.
       - model_name: club-draft
         litellm_params:
-          model: gemini/gemini-3.8-flash
-          api_key: os.environ/GEMINI_API_KEY
-          max_budget: 35  # temporary, was 5
+          model: mistral/mistral-large-4-0
+          api_key: os.environ/MISTRAL_API_KEY
+          max_budget: 15
           budget_duration: 30d
 
-      # M4 Q4 review (2026-10-06, D-M4; club_assist worklog 20261006-001500-m4-model-routing-q4-18db):
-      # club-draft-long leaves gemini-2.5-pro (Pro tier retired) for Gemini 3.8 Flash (GA, 1,048,576 ctx,
-      # 65,536 out; intro price $0.75/$3.75 per Mtok until 2026-12-31, then $1.50/$7.50).
       - model_name: club-draft-long
         litellm_params:
-          model: gemini/gemini-3.8-flash
-          api_key: os.environ/GEMINI_API_KEY
-          max_budget: 11  # temporary, was 3
+          model: mistral/mistral-large-4-0
+          api_key: os.environ/MISTRAL_API_KEY
+          max_budget: 3
           budget_duration: 30d
 
       # D21 (2026-07-06): complex reasoning on Mistral 3.5 ("Vibe" — Mistral's most
       # capable model, Dominic's call) while Anthropic is parked. Pinned dated ID
       # mistral-medium-3-5 (= mistral-medium-latest today; 262k ctx, $1.5/$7.5 per M).
+      # 2026-12-22 (Dominic): mistral-medium-3-5 retires 2027-04-30 -> Mistral Large 4 (see club-classify), same key.
       - model_name: club-complex
         litellm_params:
-          model: mistral/mistral-medium-3-5
+          model: mistral/mistral-large-4-0
           api_key: os.environ/MISTRAL_VIBE_API_KEY
           max_budget: 15
           budget_duration: 30d

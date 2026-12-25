@@ -8,12 +8,23 @@ hardening_ufw_lan_ports:
   - { port: "443", proto: "tcp", comment: "HTTPS intern" }
   - { port: "6443", proto: "tcp", comment: "k3s API server" }
   - { port: "10250", proto: "tcp", comment: "kubelet" }
-  - { port: "8472", proto: "udp", comment: "Flannel VXLAN" }
   - { port: "2379:2380", proto: "tcp", comment: "etcd" }
   - { port: "9500:9502", proto: "tcp", comment: "Longhorn" }
   - { port: "9100", proto: "tcp", comment: "Node Exporter" }
+# The flannel port is separate, see hardening_ufw_flannel_ports.
 # 1883 (Mosquitto) is no longer opened: the broker Service is ClusterIP-only (homelab#122).
 # tasks/main.yml deletes the old rule explicitly.
+
+# Pod network between the nodes (flannel). VXLAN needs 8472/udp, WireGuard needs 51820/udp.
+hardening_flannel_backend: "{{ k3s_flannel_backend | default('vxlan') }}"
+# With WireGuard, 8472 stays open as well until this is false: the switch and a rollback need it.
+hardening_flannel_keep_vxlan_port: true
+hardening_flannel_vxlan_rule: { port: "8472", proto: "udp", comment: "Flannel VXLAN" }
+hardening_flannel_wireguard_rule: { port: "51820", proto: "udp", comment: "Flannel WireGuard" }
+hardening_ufw_flannel_ports: >-
+  {{ ([hardening_flannel_vxlan_rule]
+      if hardening_flannel_backend != 'wireguard-native' or hardening_flannel_keep_vxlan_port | bool else [])
+     + ([hardening_flannel_wireguard_rule] if hardening_flannel_backend == 'wireguard-native' else []) }}
 
 # k3s CNI Subnetze (Pod CIDR + Service CIDR) — müssen für cross-node Traffic freigegeben werden
 # Flannel entpackt Pakete mit Pod-Quell-IPs; UFW kennt diese ohne explizite Regel nicht

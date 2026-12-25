@@ -11,6 +11,17 @@ k3s_server_host: "{{ hostvars[groups['k3s_server'][0]]['ansible_host'] }}"
 k3s_binary_name: "{{ 'k3s-arm64' if ansible_facts['architecture'] == 'aarch64' else 'k3s' }}"
 k3s_kubeconfig_dir: /etc/rancher/k3s
 k3s_data_dir: /var/lib/rancher/k3s
+# flannel backend of the whole cluster: vxlan or wireguard-native. Only the server has the flag; an
+# agent reads it from the server when it starts. Nodes with different backends cannot exchange pod
+# traffic, so switch all of them in one window (DEPLOYMENT.md "Encrypt pod traffic between nodes
+# (WireGuard)").
+k3s_flannel_backend: vxlan
+# Set to true only in the maintenance window (-e). The role refuses to change the backend of an installed
+# node without it.
+k3s_flannel_switch_confirmed: false
+# Pod network of the cluster (k3s default). Same value as hardening_k3s_pod_cidr (roles cannot read each
+# other's defaults). Used only with wireguard-native.
+k3s_pod_cidr: "10.42.0.0/16"
 # k3s_token: muss in infra/inventory/group_vars/secrets.yml gesetzt sein
 # The join token is written to this root-only file and passed with --token-file, so it no
 # longer sits in the world-readable systemd units (homelab#156).
@@ -29,7 +40,7 @@ k3s_audit_log_enabled: true
 k3s_audit_policy_file: "{{ k3s_kubeconfig_dir }}/audit-policy.yaml"
 k3s_audit_log_path: /var/log/k3s-audit/audit.log
 k3s_audit_log_maxsize: 20  # MB per file before rotation
-k3s_audit_log_maxbackup: 10  # rotated files kept (~20 MB/day expected, mostly Flux apply dry-runs)
+k3s_audit_log_maxbackup: 20  # rotated files kept (measured ~2 MB/h = one file per ~10 h, so ~8 days; #340)
 k3s_audit_log_maxage: 7  # days
 
 # Kubelet graceful node shutdown (homelab#102) — enabled for the mac group only, so the

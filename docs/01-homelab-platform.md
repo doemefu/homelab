@@ -41,7 +41,7 @@ Dieses Repository ist die **vollständige Infrastructure-as-Code Grundlage** fü
 
 **Netzwerk-Voraussetzungen:**
 - Statische IPs oder DHCP-Reservierungen für alle Nodes (k3s erfordert stabile IPs)
-- Intern offene Ports: `6443` (k3s API), `10250` (kubelet), `8472/UDP` (Flannel VXLAN), `2379-2380` (etcd), `9500-9502` (Longhorn)
+- Intern offene Ports: `6443` (k3s API), `10250` (kubelet), `8472/UDP` (Flannel VXLAN; mit `k3s_flannel_backend: wireguard-native` `51820/UDP`), `2379-2380` (etcd), `9500-9502` (Longhorn)
 
 ---
 
@@ -206,6 +206,7 @@ homelab/                         ← GitHub Repo Root
 │       ├─ 30_longhorn.yml       ← Longhorn Helm Chart + Default StorageClass
 │       ├─ 40_platform.yml       ← cert-manager, traefik, cloudflared
 │       ├─ 41_monitoring.yml     ← kube-prometheus-stack (Prometheus, Grafana, Alertmanager)
+│       ├─ 42_logging.yml        ← VictoriaLogs + Fluent Bit (pod logs)
 │       └─ 50_apps_infra.yml     ← PostgreSQL 17, InfluxDB 2, Mosquitto 2 (apps namespace)
 │
 ├─ cluster/                      ← Helm / Kubernetes

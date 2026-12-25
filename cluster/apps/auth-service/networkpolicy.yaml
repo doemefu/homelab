@@ -1,0 +1,56 @@
+# auth-service ingress (#127, step 2; doemefu/homelab-auth-service#133): TCP 8080 only from cloudflared (public
+# hostname auth.furchert.ch) and from the pods that call the in-cluster Service URL. Ingress only, no default-deny in
+# `apps`. Callers that use https://auth.furchert.ch (LiteLLM SSO, browsers, claude.ai) arrive through cloudflared.
+# Prometheus is not listed: auth-service has no metrics endpoint and no ServiceMonitor.
+# Applied by Flux (Kustomization `apps`, prune): merging this file applies it; reverting removes it.
+# metadata.namespace is required here: neither this kustomization nor the `apps` Flux Kustomization sets a namespace.
+# LIMIT: Kubernetes always admits traffic from the pod's own node (kubelet probes rely on it); `kubectl port-forward`
+# is unaffected.
+# Coupling: the selectors depend on the `app` labels in the callers' manifests, on cloudflared's `pod: cloudflared`
+# label (chart cloudflare-tunnel-remote, no app.kubernetes.io/* labels; all verified live 2026-12-22) and on
+# auth-service's containerPort 8080. A new in-cluster caller, or a label/port change, needs this policy updated in the
+# same change, otherwise its logins or token checks fail (DEPLOYMENT.md "auth-service NetworkPolicy").
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-service
+  namespace: apps
+  labels:
+    app: auth-service
+spec:
+  podSelector:
+    matchLabels:
+      app: auth-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: platform
+          podSelector:
+            matchLabels:
+              pod: cloudflared
+        # OIDC token endpoint, admin API, JWKS panel
+        - podSelector:
+            matchLabels:
+              app: furchert-ch
+        # JWKS, device-client admin API
+        - podSelector:
+            matchLabels:
+              app: device-service
+        # JWKS, token endpoint, login-event pull
+        - podSelector:
+            matchLabels:
+              app: data-service
+        # JWKS
+        - podSelector:
+            matchLabels:
+              app: mcp-hub
+        # JWKS
+        - podSelector:
+            matchLabels:
+              app: club-mcp
+      ports:
+        - protocol: TCP
+          port: 8080

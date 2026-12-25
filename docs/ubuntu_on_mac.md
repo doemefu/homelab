@@ -643,7 +643,7 @@ ansible mba1 -m ping
 ansible mba2 -m ping
 ```
 
-**Wichtig:** Die Firewall (UFW) wird durch die Ansible-Rolle `hardening` verwaltet — **nicht manuell konfigurieren**. Die Rolle öffnet automatisch alle benötigten k3s-Ports (6443/TCP, 8472/UDP, 10250/TCP) sowie die Pod- und Service-CIDRs (10.42.0.0/16, 10.43.0.0/16).
+**Wichtig:** Die Firewall (UFW) wird durch die Ansible-Rolle `hardening` verwaltet — **nicht manuell konfigurieren**. Die Rolle öffnet automatisch alle benötigten k3s-Ports (6443/TCP, 8472/UDP bzw. 51820/UDP mit WireGuard, 10250/TCP) sowie die Pod- und Service-CIDRs (10.42.0.0/16, 10.43.0.0/16).
 
 #### Bootstrap:
 ```bash

@@ -230,7 +230,10 @@
 
     # ── Wait for rollout ───────────────────────────────────────────────────────
 
-    - name: Open WebUI Rollout warten (bis zu 300s)
+    # Same conditions as in 53_litellm.yml (#58). Status fields that are zero are omitted by Kubernetes,
+    # hence default(0): with replicas 0 the wait passes at once instead of hanging. 90 x 10 s covers the
+    # image pull (about 7 minutes) plus the startupProbe budget.
+    - name: Open WebUI Rollout warten (bis zu 900s)
       kubernetes.core.k8s_info:
         kubeconfig: "{{ kubeconfig }}"
         kind: Deployment
@@ -239,9 +242,14 @@
       register: owui_deploy_info
       until: >
         owui_deploy_info.resources | length > 0 and
-        owui_deploy_info.resources[0].status.availableReplicas is defined and
-        owui_deploy_info.resources[0].status.availableReplicas ==
-        owui_deploy_info.resources[0].spec.replicas
-      retries: 30
+        (owui_deploy_info.resources[0].status.observedGeneration | default(0)) >=
+        owui_deploy_info.resources[0].metadata.generation and
+        (owui_deploy_info.resources[0].status.updatedReplicas | default(0)) >=
+        owui_deploy_info.resources[0].spec.replicas and
+        (owui_deploy_info.resources[0].status.replicas | default(0)) <=
+        (owui_deploy_info.resources[0].status.updatedReplicas | default(0)) and
+        (owui_deploy_info.resources[0].status.availableReplicas | default(0)) >=
+        (owui_deploy_info.resources[0].status.updatedReplicas | default(0))
+      retries: 90
       delay: 10
       delegate_to: localhost

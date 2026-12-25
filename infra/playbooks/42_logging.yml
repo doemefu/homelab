@@ -1,0 +1,123 @@
+---
+# Log pipeline: VictoriaLogs (store) + Fluent Bit (collector), pod logs only (#120, docs/adr/0005-log-pipeline.md)
+# Namespace: monitoring
+#
+# Prerequisites:
+#   - 30_longhorn.yml completed (Longhorn, recurring-job group `metrics`)
+#   - 41_monitoring.yml completed once (namespace, ServiceMonitor CRD)
+# Afterwards run 41_monitoring.yml again: it adds the Grafana data source and the alert rules.
+# Needs no secret of its own.
+#
+# Run: ansible-playbook infra/playbooks/42_logging.yml
+# Runbook (queries, retention, rollback, removal): DEPLOYMENT.md "Log pipeline (VictoriaLogs + Fluent Bit)"
+- name: Logging — VictoriaLogs + Fluent Bit
+  hosts: k3s_server
+  gather_facts: false
+  run_once: true
+  vars:
+    kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/homelab.yaml"
+    logging_manifest_dir: "{{ playbook_dir }}/../../cluster/monitoring/logging"
+    logging_values_dir: "{{ playbook_dir }}/../../cluster/values"
+    # Nodes with an SSD; they get the Longhorn node tag that the StorageClass longhorn-ssd selects. The play only adds
+    # the tag: remove it by hand from a node that leaves this list.
+    logging_ssd_nodes:
+      - mba1
+      - mba2
+    logging_ssd_tag: ssd
+
+  pre_tasks:
+    - name: Check that helm_binary is Helm 3 (#36)
+      ansible.builtin.import_tasks: tasks/helm-v3-preflight.yml
+      tags: [always]
+
+  tasks:
+    - name: Read the ServiceMonitor CRD
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: servicemonitors.monitoring.coreos.com
+      register: logging_crd_info
+      delegate_to: localhost
+
+    - name: Read the Longhorn nodes
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig }}"
+        api_version: longhorn.io/v1beta2
+        kind: Node
+        namespace: longhorn-system
+      register: logging_longhorn_nodes
+      delegate_to: localhost
+
+    - name: Assert that the prerequisites are in place
+      ansible.builtin.assert:
+        that:
+          - logging_crd_info.resources | length == 1
+          - logging_ssd_nodes | difference(logging_longhorn_nodes.resources | map(attribute='metadata.name') | list) | length == 0
+        fail_msg: >-
+          Run 30_longhorn.yml and 41_monitoring.yml first, and check that every node in logging_ssd_nodes
+          ({{ logging_ssd_nodes | join(', ') }}) is a Longhorn node.
+        quiet: true
+      delegate_to: localhost
+
+    - name: Tag the SSD nodes in Longhorn
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: patched
+        merge_type: merge
+        api_version: longhorn.io/v1beta2
+        kind: Node
+        namespace: longhorn-system
+        name: "{{ item.metadata.name }}"
+        definition:
+          spec:
+            tags: "{{ item.spec.tags | default([], true) | union([logging_ssd_tag]) }}"
+      loop: "{{ logging_longhorn_nodes.resources }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      when:
+        - item.metadata.name in logging_ssd_nodes
+        - logging_ssd_tag not in item.spec.tags | default([], true)
+      delegate_to: localhost
+
+    # The policies come first, so that the store is never reachable without them.
+    - name: Apply the StorageClass and the NetworkPolicies
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        state: present
+        src: "{{ logging_manifest_dir }}/{{ item }}"
+      loop:
+        - storageclass.yaml
+        - networkpolicy.yaml
+      delegate_to: localhost
+
+    # chart_repo_url instead of a helm_repository task: --check then works before the first real run.
+    - name: Deploy VictoriaLogs
+      kubernetes.core.helm:
+        name: victoria-logs
+        chart_ref: victoria-logs-single
+        chart_repo_url: https://victoriametrics.github.io/helm-charts
+        chart_version: "0.13.15"
+        release_namespace: monitoring
+        kubeconfig: "{{ kubeconfig }}"
+        binary_path: "{{ helm_binary }}"
+        values_files:
+          - "{{ logging_values_dir }}/victoria-logs-single.yaml"
+        wait: true
+        wait_timeout: "10m"
+      delegate_to: localhost
+
+    - name: Deploy Fluent Bit
+      kubernetes.core.helm:
+        name: fluent-bit
+        chart_ref: fluent-bit
+        chart_repo_url: https://fluent.github.io/helm-charts
+        chart_version: "0.59.1"
+        release_namespace: monitoring
+        kubeconfig: "{{ kubeconfig }}"
+        binary_path: "{{ helm_binary }}"
+        values_files:
+          - "{{ logging_values_dir }}/fluent-bit.yaml"
+        wait: true
+        wait_timeout: "10m"
+      delegate_to: localhost

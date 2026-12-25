@@ -31,7 +31,7 @@ Follow this loop for **every change** to this repository:
 | k3s version pinning | `infra/roles/k3s/defaults/main.yml` (`k3s_version`) | `20_k3s.yml` |
 | Longhorn storage | `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml` | `30_longhorn.yml` |
 | Longhorn recurring snapshot/trim schedule and retention | `infra/playbooks/30_longhorn.yml` (the `daily-snapshot`, `metrics-snapshot-cleanup` and `metrics-filesystem-trim` RecurringJob tasks) | `30_longhorn.yml` |
-| Longhorn recurring snapshot per-volume exclusions (PVC labels) | the playbook owning the PVC — today `infra/playbooks/41_monitoring.yml` (Prometheus PVC) | `41_monitoring.yml` |
+| Longhorn recurring snapshot per-volume exclusions (PVC labels) | the playbook owning the PVC — today `infra/playbooks/41_monitoring.yml` (Prometheus PVC) and `cluster/values/victoria-logs-single.yaml` (logs) | `41_monitoring.yml`, `42_logging.yml` |
 | Default StorageClass | `infra/playbooks/30_longhorn.yml` (sets longhorn as default) | `30_longhorn.yml` |
 | App-data backup script (components, retention, verification) | `scripts/backup-app-data.sh` | none (run the script) |
 | restic repository copy script (copy, verification, retention) | `scripts/copy-restic-repo.sh` | none (run the script; `--dry-run` changes nothing) |
@@ -40,6 +40,7 @@ Follow this loop for **every change** to this repository:
 | Cloudflare Tunnel ingress list | `infra/playbooks/40_platform.yml` (`cf_ingress_body` fact) | `40_platform.yml` |
 | Traefik configuration | `infra/playbooks/40_platform.yml` (HelmChartConfig) | `40_platform.yml` |
 | Monitoring (Prometheus/Grafana/Alertmanager) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml` | `41_monitoring.yml` |
+| Log pipeline (store, collector, which logs are collected) | `infra/playbooks/42_logging.yml`, `cluster/values/{victoria-logs-single,fluent-bit}.yaml`, `cluster/monitoring/logging/`; test `scripts/test-log-pipeline.py` | `42_logging.yml` |
 | Alertmanager Discord webhook | `infra/playbooks/41_monitoring.yml` (Helm values) | `41_monitoring.yml` |
 | Shared app infrastructure | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` | `50_apps_infra.yml` |
 | n8n runtime | `infra/playbooks/52_n8n.yml`, `cluster/apps/n8n/` | `52_n8n.yml` |
@@ -253,22 +254,24 @@ unimplemented), so these bumps are manual:
    real run.
 
 ### Helm Chart Version Tracking (Automated Freshness Check)
-- Container images: Pinned tags for every image; the 9 platform images listed in "Digest-Pinned Platform Images" below also carry a digest (`repo:tag@sha256:...`) — Flux-managed app images (auth-service, device-service, furchert-ch, data-service) stay tag-pinned via `ImagePolicy`/Flux image automation instead
+- Container images: Pinned tags for every image; the 11 platform images listed in "Digest-Pinned Platform Images" below also carry a digest (`repo:tag@sha256:...`) — Flux-managed app images (auth-service, device-service, furchert-ch, data-service) stay tag-pinned via `ImagePolicy`/Flux image automation instead
 - Python packages: `infra/requirements.yml`
 - GitHub Actions `uses:` steps: full commit SHA with a `# vX.Y.Z` comment in `.github/workflows/{ci,codeql,helm-chart-freshness}.yml` — see the header comment in `ci.yml` for the re-pinning procedure (`gh api repos/<owner>/<repo>/git/ref/tags/<tag>`). The `Check Action Pins` job (`scripts/check-action-pins.py`, parses the workflow YAML) fails on any `uses:` value that is not a local path, a full commit SHA or a `docker://…@sha256:` digest. Dependabot's `github-actions` entry has a 7-day `cooldown` for version updates (security updates skip it)
 - CI-downloaded binaries (shellcheck, actionlint, kustomize, kubeconform, conftest, promtool in `ci.yml`): sha256-verified against the upstream release's own checksum before extraction, and the verified binary itself is the one that runs — ShellCheck in a single step with no third-party action (homelab-device-service#126)
 
 ### Digest-Pinned Platform Images
 
-The 9 platform images (open-webui, litellm, n8n, cloudflared, pgvector,
-postgres-exporter, mosquitto, mosquitto-exporter, coroot-node-agent) are pinned by **tag
+The 11 platform images (open-webui, litellm, n8n, cloudflared, pgvector,
+postgres-exporter, mosquitto, mosquitto-exporter, coroot-node-agent,
+victoria-logs, fluent-bit) are pinned by **tag
 and digest** (`repo:tag@sha256:...`), not tag alone — a tag can be
 repointed upstream/registry-side without changing what's in git, but a
-digest can't. Each pin's comment records the multi-arch **index**
-digest and the date it was resolved; it does not repeat the
-per-platform digests (those are a point-in-time implementation detail
-of the index, not separately re-verified — the `image:`/`image.tag`
-line's index digest is the actual source of truth).
+digest can't. The `image:`/`image.tag` line with its multi-arch **index**
+digest is the source of truth. The comment above it says what matters for
+an upgrade. Leave version and digest out of it for the images that Dependabot
+bumps (open-webui, litellm, n8n), because Dependabot changes only the
+image line. If a comment does say "Pinned <version>" or names a digest, it
+must match: the CI job `Check Image Pins` fails otherwise.
 
 **Locations:**
 - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml` — `image:` field
@@ -276,6 +279,8 @@ line's index digest is the actual source of truth).
   CI kubeconform/conftest loops like the three above)
 - `cluster/values/cloudflared.yaml` — `image.tag` (see that file's own
   comment for why the digest lives in `tag` rather than a dedicated field)
+- `cluster/values/{victoria-logs-single,fluent-bit}.yaml` — `image.tag`, bumped
+  together with the chart version in `42_logging.yml`
 - `infra/playbooks/50_apps_infra.yml` — `image:` field for pgvector,
   postgres-exporter, mosquitto, and mosquitto-exporter (embedded
   `kubernetes.core.k8s` tasks)
@@ -289,21 +294,24 @@ line's index digest is the actual source of truth).
    line is the index digest to use in `repo:tag@sha256:<digest>`). If either
    architecture is missing, do not pin (the image wouldn't run on part of the cluster).
 2. Update the `image:` (or `image.tag`) line to `repo:<new-tag>@sha256:<index-digest>`
-   and the one-line explanatory comment above it with the new index digest + resolution date.
+   and any version, digest or resolution date in the comment above it.
 3. Validate:
-   - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml`: covered by
+   - all of them: `python3 scripts/check-image-pins.py` (CI job `Check Image Pins`) checks that
+     every image reference in `cluster/`, `infra/playbooks/` and `infra/roles/` has the form
+     `repo:tag@sha256:<64-hex-digest>` and matches its comment.
+   - `cluster/apps/{open-webui,litellm,n8n}/deployment.yaml`: also covered by
      `scripts/validate-manifests.sh` and the
      `| conftest test --policy policy/kubernetes/ --all-namespaces -` loop in
      "Reproducing each check locally" below (open-webui, litellm, and n8n are already
      in both directory lists; `deny-latest-image.rego` already accepts any `@sha256:...`-suffixed
      reference regardless of tag).
+   - `cluster/values/{victoria-logs-single,fluent-bit}.yaml`: the CI job `Test Log Pipeline`
+     also runs both images with the rendered config.
    - `cluster/values/cloudflared.yaml` and `infra/playbooks/50_apps_infra.yml`
      (pgvector, postgres-exporter, mosquitto, mosquitto-exporter): not rendered by
      `kustomize build` and out of scope for CI's `enforce-cluster-policies` job (see
      `.github/workflows/ci.yml` / `policy/kubernetes/README.md`) — run `ansible-lint
-     infra/` and manually confirm the `image:`/`image.tag` line matches
-     `repo:tag@sha256:<64-hex-digest>`. There is currently no automated policy check
-     of these 5 images' pin format (a follow-up, not part of this procedure).
+     infra/`; `check-image-pins.py` is the only automated check of these images.
 4. `ansible-playbook infra/playbooks/50_apps_infra.yml --check --diff` (or the
    matching playbook) should show only the intended image-line change, no drift.
 
@@ -639,6 +647,7 @@ detect-changes  (Detect Changed Areas — dorny/paths-filter dispatcher)
       ├─► lint-shell                      (Lint Shell Scripts)
       ├─► lint-workflows                  (Lint GitHub Workflows — actionlint)
       ├─► check-action-pins               (Check Action Pins — uses: allowlist)
+      ├─► check-image-pins                (Check Image Pins — tag, digest, comment)
       ├─► ansible-lint                    (Ansible Lint)
       ├─► validate-kubernetes-manifests   (kustomize build → kubeconform)
       ├─► test-prometheus-rules           (Test Prometheus Rules — promtool)
@@ -648,10 +657,15 @@ detect-changes  (Detect Changed Areas — dorny/paths-filter dispatcher)
                    ci-summary  (CI Summary — required status check)
 ```
 
-Path filtering keeps PRs fast: a YAML-only change skips Ansible Lint and
-kubeconform, an Ansible-only change skips kubeconform, and so on. `CI Summary`
-is the only check the branch ruleset requires; it passes when every dependency
-is `success` or `skipped` and fails on any `failure`/`cancelled`.
+Path filtering keeps PRs fast: a `cluster/`-only change skips Ansible Lint, an
+`infra/`-only change skips kubeconform and conftest (except
+`infra/roles/k3s/defaults/main.yml`, which holds the Kubernetes version), a
+docs-only change skips both, and so on. A change to `ci.yml` itself runs every
+job. The filters use `predicate-quantifier: some-with-excludes`, so a `!…`
+pattern only excludes; a file that changes a job's result must be listed in that
+job's filter. `CI Summary` is the only check the branch ruleset requires; it
+passes when every dependency is `success` or `skipped` and fails on any
+`failure`/`cancelled`.
 
 ### What each check enforces
 
@@ -661,8 +675,9 @@ is `success` or `skipped` and fails on any `failure`/`cancelled`.
 | Lint Shell Scripts | `shellcheck` (pinned version; release asset checked against a pinned sha256) over `scripts/`. |
 | Lint GitHub Workflows | `actionlint` over `.github/workflows/`. |
 | Check Action Pins | `scripts/check-action-pins.py`: parses `.github/workflows/`; every `uses` value is a local path, `owner/repo@<40-hex SHA>` or `docker://…@sha256:<digest>`. |
+| Check Image Pins | `scripts/check-image-pins.py`: every container image reference in `cluster/`, `infra/playbooks/` and `infra/roles/` has a tag and a digest, and a "Pinned <version>" comment or a digest in the comment matches it. |
 | Ansible Lint | `ansible-lint` (production profile) over `infra/`. |
-| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
+| Validate Kubernetes Manifests | `scripts/validate-manifests.sh`: `kustomize build` for each per-app overlay, the plain monitoring manifests and the root `cluster/` kustomization (the generated Flux bundle), validated by `kubeconform` (strict + CRD catalog). Blocking for the live Kubernetes version, taken from `k3s_version` in `infra/roles/k3s/defaults/main.yml`; report-only (warnings and a job summary) for the next two minor versions (`X.Y+1.0`, `X.Y+2.0`). A built-in kind whose apiVersion has no schema for a version counts as invalid (removed API). |
 | Test Prometheus Rules | `scripts/promtool-test-rules.sh`: `promtool check rules` and the unit tests in `cluster/values/tests/*.test.yml` for the custom rules in `cluster/values/kube-prometheus-stack.yaml`. Runs when that file, the tests, the script or `ci.yml` change. |
 | Enforce Cluster Policies | Conftest/OPA policies in `policy/kubernetes/` enforcing the CLAUDE.md non-negotiables (no `:latest`, resource limits in `apps`, namespace allowlist, no `cluster-admin` for `apps` subjects). |
 
@@ -687,6 +702,10 @@ actionlint
 # Action pins (allowlist; needs PyYAML, CI pins pyyaml==6.0.3)
 python3 scripts/check-action-pins.py
 
+# Container image pins (needs PyYAML as above)
+python3 -m unittest discover -s scripts/tests
+python3 scripts/check-image-pins.py
+
 # Ansible
 ansible-lint infra/
 
@@ -700,12 +719,13 @@ scripts/validate-manifests.sh
 pip install "pyyaml==6.0.3"
 PROMTOOL=/path/to/promtool scripts/promtool-test-rules.sh
 
-# Cluster policies — CI evaluates each per-app overlay with --all-namespaces
+# Cluster policies — CI evaluates each rendered directory with --all-namespaces
 brew install conftest
 conftest verify --policy policy/kubernetes/
 for d in cluster/apps/auth-service cluster/apps/device-service cluster/apps/data-service \
          cluster/apps/mcp-hub cluster/apps/litellm cluster/apps/n8n cluster/apps/open-webui \
-         cluster/apps; do
+         cluster/apps/club-mcp cluster/monitoring/coroot-node-agent cluster/monitoring/logging \
+         cluster/apps cluster; do
   kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -
 done
 ```

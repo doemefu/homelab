@@ -53,7 +53,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 - **Distribution**: k3s v1.32.13+k3s1, containerd 2.1.5 (lightweight, embedded SQLite datastore on the single control plane, ServiceLB)
 - **Ingress**: Traefik (with Cloudflare Tunnel)
 - **TLS**: cert-manager v1.17.1 with Let's Encrypt (DNS-01 challenge via Cloudflare)
-- **CNI**: Flannel (VXLAN overlay)
+- **CNI**: Flannel (VXLAN overlay; WireGuard can be selected with `k3s_flannel_backend`, see [DEPLOYMENT.md](DEPLOYMENT.md#encrypt-pod-traffic-between-nodes-wireguard))
 
 ### Storage
 - **Primary**: Longhorn v1.7.2 (distributed block storage, RF=2, default StorageClass)
@@ -102,7 +102,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 | **Provisioning** | Idempotent node bootstrap, base hardening, storage setup | `infra/playbooks/00_bootstrap.yml`, `10_base.yml`, `infra/roles/{base,hardening,storage,mac_tweaks,netmon_node}` |
 | **Kubernetes** | k3s install/upgrade, Traefik config, cert-manager, Cloudflare tunnel | `infra/playbooks/20_k3s.yml`, `40_platform.yml` |
 | **Storage** | Longhorn as default StorageClass (RF=2), local-path as non-default fallback | `infra/playbooks/30_longhorn.yml`, `cluster/values/longhorn.yaml` |
-| **Observability** | kube-prometheus-stack, ServiceMonitors, Alertmanager→Discord, coroot-node-agent egress metrics (NM-2, spike-gated) | `infra/playbooks/41_monitoring.yml`, `cluster/values/kube-prometheus-stack.yaml`, `cluster/monitoring/coroot-node-agent/` |
+| **Observability** | kube-prometheus-stack, ServiceMonitors, Alertmanager→Discord, coroot-node-agent egress metrics (NM-2, spike-gated), pod logs in VictoriaLogs via Fluent Bit (#120) | `infra/playbooks/41_monitoring.yml`, `42_logging.yml`, `cluster/values/{kube-prometheus-stack,victoria-logs-single,fluent-bit}.yaml`, `cluster/monitoring/{coroot-node-agent,logging}/` |
 | **Shared Infrastructure** | PostgreSQL 17, InfluxDB 2, Mosquitto 2 (+ exporters) | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` |
 | **App Runtimes** | n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
 | **App Secrets/Bootstrap** | Auth/device/n8n/litellm secrets + DB bootstrap | `infra/playbooks/59_app_services.yml` |
@@ -133,7 +133,7 @@ All external access is via Cloudflare Tunnel. Canonical hostnames are configured
 
 | URL | Purpose | Used By |
 |-----|---------|---------|
-| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | n8n SSO configuration |
+| `https://auth.furchert.ch/.well-known/openid-configuration` | OIDC discovery | OIDC clients that configure themselves from the issuer |
 | `https://auth.furchert.ch/oauth2/authorize` | Authorization endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/oauth2/token` | Token endpoint | LiteLLM SSO |
 | `https://auth.furchert.ch/userinfo` | UserInfo endpoint | LiteLLM SSO |
@@ -218,7 +218,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | **SSH** | Keys only, `PasswordAuthentication no`, `PermitRootLogin no`, `MaxAuthTries 3` |
 | **Firewall (UFW)** | Default deny incoming; LAN-only rules for k3s, Longhorn, Node Exporter ports |
 | **Secrets** | SOPS + age encryption; no plaintext in git; age key stored outside repo |
-| **Container Images** | No `:latest` tags anywhere; the 8 platform images (open-webui, litellm, n8n, cloudflared, pgvector, postgres-exporter, mosquitto, mosquitto-exporter) are pinned by tag **and** SHA-256 digest (`repo:tag@sha256:...`, #57) — see CONTRIBUTING.md § "Digest-Pinned Platform Images" |
+| **Container Images** | No `:latest` tags anywhere; the platform images (list: CONTRIBUTING.md) are pinned by tag **and** SHA-256 digest (`repo:tag@sha256:...`, #57) — see CONTRIBUTING.md § "Digest-Pinned Platform Images" |
 | **External Exposure** | Exclusively via Cloudflare Tunnel (no public IPs, no port forwarding) |
 | **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system` |
 | **Storage** | Longhorn default (RF=2), local-path non-default fallback |
@@ -247,6 +247,7 @@ infra/
     30_longhorn.yml           # Longhorn storage system
     40_platform.yml           # cert-manager, Cloudflare Tunnel, Traefik
     41_monitoring.yml         # kube-prometheus-stack (Helm)
+    42_logging.yml            # Log pipeline: VictoriaLogs + Fluent Bit (Helm)
     50_apps_infra.yml         # Shared app infrastructure (PostgreSQL, InfluxDB, Mosquitto)
     52_n8n.yml                 # n8n deployment (Ansible-managed)
     53_litellm.yml            # LiteLLM deployment (Ansible-managed)
@@ -297,10 +298,13 @@ cluster/
   ci-runner/                  # CI runner namespaces and policies (56_ci_runner.yml, not Flux; ADR 0006, proposed)
   monitoring/                 # Plain monitoring manifests
     coroot-node-agent/         # Ansible-managed (41_monitoring.yml): DaemonSet, Service, ServiceMonitor
+    logging/                   # Ansible-managed (42_logging.yml): StorageClass, NetworkPolicies
   platform/                   # Helm chart references (remote charts)
   values/                     # Pinned Helm values
     kube-prometheus-stack.yaml # Prometheus/Grafana/Alertmanager config
     cloudflared.yaml           # Cloudflare Tunnel Helm values
+    victoria-logs-single.yaml  # Log store config
+    fluent-bit.yaml            # Log collector config
     longhorn.yaml              # Longhorn storage config
     cert-manager.yaml          # cert-manager config
     postgresql.yaml            # PostgreSQL 17 config
@@ -328,6 +332,7 @@ docs/                        # Architecture and planning documents
 scripts/                     # Utility scripts
   smoke-test-litellm.sh       # LiteLLM health and endpoint verification
   check-helm-chart-versions.py # Weekly Helm chart freshness check (invoked by .github/workflows/helm-chart-freshness.yml)
+  test-log-pipeline.py        # End-to-end test of the log pipeline config (CI only)
   kine-offline-compact.sh     # k3s kine/SQLite offline compaction runbook (#129) — see DEPLOYMENT.md
   kine-offline-compact.py     # Offline compaction SQL, invoked by kine-offline-compact.sh
 

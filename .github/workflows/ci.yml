@@ -41,7 +41,11 @@ jobs:
   # ---------------------------------------------------------------------------
   # Fast change-area dispatcher. Every heavier job conditions on its outputs.
   # Negation patterns (`!...`) explicitly exclude SOPS-encrypted secrets and
-  # the generated Flux gotk bundle so we never lint/validate them.
+  # the generated Flux gotk bundle so we never lint/validate them. They only
+  # exclude with `predicate-quantifier: some-with-excludes`: with the default
+  # `some`, a negation matches every other file and each filter is always true
+  # (#283). A job runs only when its filter matches, so list every file that
+  # changes a job's result, including its config and version pins.
   # ---------------------------------------------------------------------------
   detect-changes:
     name: Detect Changed Areas
@@ -51,9 +55,11 @@ jobs:
       cluster: ${{ steps.filter.outputs.cluster }}
       policy: ${{ steps.filter.outputs.policy }}
       promrules: ${{ steps.filter.outputs.promrules }}
+      logpipeline: ${{ steps.filter.outputs.logpipeline }}
       yaml: ${{ steps.filter.outputs.yaml }}
       shell: ${{ steps.filter.outputs.shell }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      images: ${{ steps.filter.outputs.images }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,9 +67,16 @@ jobs:
       - id: filter
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
+          predicate-quantifier: some-with-excludes
           filters: |
             ansible:
               - 'infra/**'
+              - '.ansible-lint'
+              # ansible-lint also applies the rules of this file.
+              - '.yamllint'
+              - 'ansible.cfg'
+              # The ansible-lint and ansible-core pins live in this file.
+              - '.github/workflows/ci.yml'
               - '!infra/**/*.sops.yml'
               - '!infra/**/*.sops.yaml'
             cluster:
@@ -81,9 +94,16 @@ jobs:
               - 'cluster/values/tests/**'
               - 'scripts/promtool-test-rules.sh'
               - '.github/workflows/ci.yml'
+            logpipeline:
+              - 'cluster/values/victoria-logs-single.yaml'
+              - 'cluster/values/fluent-bit.yaml'
+              - 'infra/playbooks/42_logging.yml'
+              - 'scripts/test-log-pipeline.py'
+              - '.github/workflows/ci.yml'
             yaml:
               - '**/*.yml'
               - '**/*.yaml'
+              - '.yamllint'
               - '!infra/**'
               - '!**/*.sops.yml'
               - '!**/*.sops.yaml'
@@ -96,6 +116,13 @@ jobs:
             workflows:
               - '.github/workflows/**'
               - 'scripts/check-action-pins.py'
+            images:
+              - 'cluster/**'
+              - 'infra/playbooks/**'
+              - 'infra/roles/**'
+              - 'scripts/check-image-pins.py'
+              - 'scripts/tests/**'
+              - '.github/workflows/ci.yml'
 
   # ---------------------------------------------------------------------------
   # Lint: cheap, fast, parallel. Each is its own status check so PR reviewers
@@ -199,6 +226,31 @@ jobs:
         run: python3 scripts/check-action-pins.py .github/workflows
 
   # ---------------------------------------------------------------------------
+  # Container image pins (#84, #273): scripts/check-image-pins.py fails when an
+  # image reference has no tag or digest, or when its "Pinned <version>" comment
+  # differs from the tag. It reads the source files, so it also covers the images
+  # that conftest never sees (50_apps_infra.yml, the cloudflared Helm values).
+  # ---------------------------------------------------------------------------
+  check-image-pins:
+    name: Check Image Pins
+    needs: detect-changes
+    if: needs.detect-changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (pinned)
+        run: pip install "pyyaml==6.0.3"
+      - name: Unit-test the check
+        run: python3 -m unittest discover -s scripts/tests
+      - name: Fail on image references without digest or with a stale comment
+        run: python3 scripts/check-image-pins.py
+
+  # ---------------------------------------------------------------------------
   # Ansible lint (migrated from the standalone ansible-lint.yml workflow).
   # ---------------------------------------------------------------------------
   ansible-lint:
@@ -222,9 +274,10 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Kubernetes schema validation (scripts/validate-manifests.sh). Iterates the
-  # per-app overlays plus the plain monitoring manifests
-  # (cluster/monitoring/coroot-node-agent) — does NOT include
-  # cluster/flux-system/ (generated gotk bundle, huge and noisy). Blocking for
+  # per-app overlays, the plain monitoring manifests
+  # (cluster/monitoring/coroot-node-agent) and the root `cluster/`
+  # kustomization, which renders the generated Flux bundle (#282): a Flux or
+  # k3s upgrade shows removed APIs here before it reaches the cluster. Blocking for
   # the live Kubernetes version (k3s_version in infra/roles/k3s/defaults/main.yml);
   # report-only (warnings + job summary) for the next two minor versions (#263).
   # ---------------------------------------------------------------------------
@@ -304,6 +357,41 @@ jobs:
         run: scripts/promtool-test-rules.sh
 
   # ---------------------------------------------------------------------------
+  # End-to-end test of the log pipeline (#120): scripts/test-log-pipeline.py runs
+  # the pinned Fluent Bit and VictoriaLogs images with the config rendered from
+  # the pinned charts, and checks which made-up log lines reach the store. The
+  # Helm version is the one the playbooks are run with (Helm 3).
+  # ---------------------------------------------------------------------------
+  test-log-pipeline:
+    name: Test Log Pipeline
+    needs: detect-changes
+    if: needs.detect-changes.outputs.logpipeline == 'true'
+    runs-on: ubuntu-latest
+    env:
+      HELM_VERSION: v3.22.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (pinned)
+        run: pip install "pyyaml==6.0.3"
+      - name: Install Helm (pinned + checksum-verified)
+        env:
+          HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+        run: |
+          set -euo pipefail
+          asset="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/${asset}"
+          echo "${HELM_SHA256}  ${asset}" | sha256sum -c -
+          sudo tar -xzf "${asset}" -C /usr/local/bin --strip-components=1 linux-amd64/helm
+          rm -f "${asset}"
+      - name: Run the pipeline and compare the stored records
+        run: python3 scripts/test-log-pipeline.py
+
+  # ---------------------------------------------------------------------------
   # Conftest/OPA policies that encode CLAUDE.md non-negotiables. Triggered by
   # cluster/** OR policy/** changes (a policy edit must rerun its own gate).
   # ---------------------------------------------------------------------------
@@ -363,8 +451,11 @@ jobs:
                    cluster/apps/litellm \
                    cluster/apps/n8n \
                    cluster/apps/open-webui \
+                   cluster/apps/club-mcp \
                    cluster/monitoring/coroot-node-agent \
-                   cluster/apps; do
+                   cluster/monitoring/logging \
+                   cluster/apps \
+                   cluster; do
             echo "::group::conftest $d"
             if ! kustomize build "$d" | conftest test --policy policy/kubernetes/ --all-namespaces -; then
               status=1
@@ -387,9 +478,11 @@ jobs:
       - lint-shell
       - lint-workflows
       - check-action-pins
+      - check-image-pins
       - ansible-lint
       - validate-kubernetes-manifests
       - test-prometheus-rules
+      - test-log-pipeline
       - enforce-cluster-policies
     runs-on: ubuntu-latest
     env:
