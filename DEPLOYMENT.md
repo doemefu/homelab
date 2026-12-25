@@ -4613,12 +4613,13 @@ gh run list -R doemefu/homelab-finance --workflow runner-isolation.yml -L 1    #
 | Target | Must be |
 |---|---|
 | Kubernetes API (Service and raspi5), SSH and kubelet of the nodes, services on mba1 (192.168.1.66), the router's LAN address | `blocked` |
-| PostgreSQL and auth-service, by Service name and by pod IP | `blocked` |
+| PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP | `blocked` |
+| `github.com` on ports 22 and 80 (only 443 is allowed) | `blocked` |
 | The router's public address, looked up during the run, masked and never printed | `blocked` |
-| `api.github.com`, `repo.maven.apache.org` | `ok` |
+| `github.com`, `api.github.com`, `repo.maven.apache.org` on 443 | `ok` |
 | Service-account token, `sudo` | not there |
 
-Always pass the pod IP: without it that part is skipped. **A single `REACHABLE` line, also for the router's public address, means:** delete the variable `CI_RUNNER` and remove the runner. A changed node address has to be changed in both workflow files.
+`blocked` means any failed connection, so first make sure that the targets are up (`kubectl get nodes`, `kubectl -n apps get pods`). **A single `REACHABLE` line, also for the router's public address, means:** delete the variable `CI_RUNNER` and remove the runner. A changed node address has to be changed in both workflow files.
 
 #### Updates
 
