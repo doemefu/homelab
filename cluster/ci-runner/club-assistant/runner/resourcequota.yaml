@@ -1,0 +1,14 @@
+# Patch of base/runner/resourcequota.yaml: up to two small runner pods.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: default
+spec:
+  hard:
+    pods: "2"
+    requests.cpu: 500m
+    requests.memory: 512Mi
+    requests.ephemeral-storage: 6Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+    limits.ephemeral-storage: 6Gi

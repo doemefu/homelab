@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check whether any Helm chart pinned in .github/helm-tracking/Chart.yaml
-has a newer version available upstream.
+has a newer version available upstream. The CI runner (ADR 0006) is checked too:
+the runner image and the ARC charts have no chart index, so their pins are read
+from where they are used and compared with the GitHub releases (GITHUB_RELEASES).
 
 This replaces Dependabot's "helm" package-ecosystem, which ran for ~14
 weekly cycles (2026-05-27 to 2026-09-04) against this same tracking chart
@@ -28,6 +30,8 @@ by hand — no CI caller uses this flag.
 """
 
 import argparse
+import datetime
+import json
 import os
 import re
 import sys
@@ -40,7 +44,10 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHART_YAML = REPO_ROOT / ".github" / "helm-tracking" / "Chart.yaml"
+RUNNER_VALUES = REPO_ROOT / "cluster" / "values" / "gha-runner-scale-set.yaml"
+RUNNER_PLAYBOOK = REPO_ROOT / "infra" / "playbooks" / "56_ci_runner.yml"
 USER_AGENT = "homelab-helm-chart-freshness-check (+https://github.com/doemefu/homelab)"
+RUNNER_UPDATE_DAYS = 30
 
 
 def semver_key(version):
@@ -116,6 +123,78 @@ def latest_version(index, chart_name):
     return max(versions, key=semver_key)
 
 
+def runner_pin():
+    values = yaml.safe_load(RUNNER_VALUES.read_text())
+    image = values["template"]["spec"]["containers"][0]["image"]
+    return image.partition("@")[0].rpartition(":")[2]
+
+
+def arc_pin():
+    return yaml.safe_load(RUNNER_PLAYBOOK.read_text())[0]["vars"]["ci_runner_chart_version"]
+
+
+RUNNER = "actions-runner image"
+# (name, repository, prefix of the release tags, function that reads the pin)
+GITHUB_RELEASES = (
+    (RUNNER, "actions/runner", "v", runner_pin),
+    ("ARC charts", "actions/actions-runner-controller", "gha-runner-scale-set-", arc_pin),
+)
+
+
+def fetch_releases(repository):
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    if os.environ.get("GH_TOKEN"):  # without it: 60 requests per hour and IP address
+        headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+    url = "https://api.github.com/repos/{}/releases?per_page=100".format(repository)
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
+        return json.load(response)
+
+
+def newer_releases(releases, prefix, pinned):
+    """Return [(version, publication date)] of the stable releases above `pinned`, oldest version first."""
+    stable = [
+        (release["tag_name"][len(prefix):], release["published_at"][:10])
+        for release in releases
+        if release["tag_name"].startswith(prefix)
+        and not release["draft"]
+        and not release["prerelease"]
+    ]
+    if not stable:
+        raise ValueError("no stable release with a tag {}*".format(prefix))
+    newer = [entry for entry in stable if semver_key(entry[0]) > semver_key(pinned)]
+    return sorted(newer, key=lambda entry: semver_key(entry[0]))
+
+
+def check_github_releases(outdated, current, errors):
+    """Extend the three lists; return the reminder text for the runner image ("" if it is current)."""
+    reminder = ""
+    for name, repository, prefix, read_pin in GITHUB_RELEASES:
+        url = "https://github.com/" + repository
+        try:
+            pinned = read_pin()
+            newer = newer_releases(fetch_releases(repository), prefix, pinned)
+            due = newer and min(
+                datetime.date.fromisoformat(published) for _, published in newer
+            ) + datetime.timedelta(days=RUNNER_UPDATE_DAYS)
+        except (OSError, ValueError, LookupError, TypeError, AttributeError, yaml.YAMLError) as exc:
+            # OSError covers URLError, HTTPError, timeouts and a missing file.
+            message = "{}: {}".format(type(exc).__name__, exc)
+            errors.append((name, url, message))
+            if name == RUNNER:
+                reminder = "The {} could not be checked for updates: {}".format(name, message)
+            continue
+        if not newer:
+            current.append((name, pinned))
+            continue
+        outdated.append((name, pinned, newer[-1][0], url))
+        if name == RUNNER:
+            reminder = (
+                "The {} {} is behind {}. Update it by {}: GitHub may send no jobs to a runner that is more than "
+                '{} days behind a newer release (DEPLOYMENT.md "CI runner", "Updates").'
+            ).format(name, pinned, newer[-1][0], due, RUNNER_UPDATE_DAYS)
+    return reminder
+
+
 def build_report(outdated, current, errors):
     lines = ["# Helm chart freshness report", ""]
     if outdated:
@@ -129,11 +208,11 @@ def build_report(outdated, current, errors):
         # the "all current" line, which would misreport a pure connectivity
         # failure as "everything is up to date".
         lines.append(
-            "{} chart(s) could not be checked (see Errors below); "
-            "no outdated charts detected among the rest.".format(len(errors))
+            "{} chart(s) or release(s) could not be checked (see Errors below); "
+            "nothing outdated detected among the rest.".format(len(errors))
         )
     else:
-        lines.append("All tracked charts are at their latest available version.")
+        lines.append("All tracked charts and releases are at their latest available version.")
     if current:
         lines.append("")
         lines.append(
@@ -212,6 +291,8 @@ def main():
         else:
             current.append((name, pinned))
 
+    runner_reminder = check_github_releases(outdated, current, errors)
+
     report = build_report(outdated, current, errors)
     print(report)
 
@@ -222,13 +303,14 @@ def main():
                 handle.write("outdated={}\n".format("true" if outdated else "false"))
                 handle.write("has_errors={}\n".format("true" if errors else "false"))
                 # A random, unguessable delimiter — the report body embeds
-                # `name`/`version` strings read from six *external*,
-                # untrusted index.yaml files, so a fixed delimiter string
+                # `name`/`version` strings read from *external*,
+                # untrusted sources, so a fixed delimiter string
                 # could in principle be used to inject extra key=value
                 # lines into GITHUB_OUTPUT if an upstream index ever
                 # contained a matching line.
                 delimiter = "helm_freshness_report_{}".format(uuid.uuid4().hex)
                 handle.write("report<<{}\n{}\n{}\n".format(delimiter, report, delimiter))
+                handle.write("runner_reminder<<{}\n{}\n{}\n".format(delimiter, runner_reminder, delimiter))
 
     # Every per-chart failure — including every single chart failing — is
     # surfaced through `has_errors` / the report text, never through the

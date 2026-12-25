@@ -1,6 +1,7 @@
 # Runner scale set (chart gha-runner-scale-set), shared by every registered repository.
-# infra/playbooks/56_ci_runner.yml adds the per-repository values: githubConfigUrl, runnerScaleSetName, maxRunners and
-# controllerServiceAccount. Decisions and limits: docs/adr/0006-self-hosted-ci-runner.md.
+# infra/playbooks/56_ci_runner.yml adds the per-repository values: githubConfigUrl, runnerScaleSetName, maxRunners,
+# controllerServiceAccount, and for the runner pod the resources, the size of the work volume and the anti-affinity.
+# scripts/test-ci-runner-charts.py checks the merged result in CI. Decisions: docs/adr/0006-self-hosted-ci-runner.md.
 
 # Secret in the runner namespace, written by the playbook. Runner pods have no service-account token and do not mount it.
 githubConfigSecret: github-app
@@ -57,29 +58,17 @@ template:
     containers:
       - name: runner # the name is fixed by the controller
         # Pinned 2.339.1 (index digest, amd64 + arm64), resolved 2026-12-21 from ghcr.io.
-        # GitHub stops sending jobs to a runner that is more than 63 days behind a newer release: bump in time.
+        # Update within 30 days of a newer release, or GitHub may send no more jobs (DEPLOYMENT.md "CI runner", "Updates").
         image: ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
         command: ["/home/runner/run.sh"]
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
             drop: ["ALL"]
-        resources:
-          requests:
-            cpu: 500m
-            # Equal to the limit: these nodes have no memory eviction threshold, so memory must never be overcommitted.
-            memory: 3Gi
-            ephemeral-storage: 5Gi
-          limits:
-            cpu: "3" # one of the four threads of mba2 stays free
-            memory: 3Gi
-            # Work directory, container layer and logs together. The kubelet measures it periodically and evicts the pod.
-            # The image comes on top (DEPLOYMENT.md "CI runner", disk budget).
-            ephemeral-storage: 5Gi
+        # The playbook adds `resources` per repository (ci_runner_repositories).
         volumeMounts:
           - name: work
             mountPath: /home/runner/_work
     volumes:
       - name: work
-        emptyDir:
-          sizeLimit: 4Gi
+        emptyDir: {} # the playbook adds sizeLimit per repository

@@ -1,6 +1,7 @@
 # CI runs give way to everything else: a pod without a PriorityClass has priority 0 and may preempt a runner, and under
-# disk pressure the kubelet prefers lower priorities when it evicts. There is no memory eviction on these nodes; the
-# memory limit of the runner covers that. preemptionPolicy Never: a runner that does not fit stays Pending.
+# disk pressure the kubelet prefers lower priorities when it evicts. Memory is different: these nodes have no memory
+# eviction threshold, and the kernel's OOM killer does not know priorities. The runner's low memory request makes a large
+# CI process the likely victim there (ADR 0006, "Memory"). preemptionPolicy Never: a runner that does not fit stays Pending.
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
 metadata:

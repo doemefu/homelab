@@ -1,5 +1,6 @@
 # Checks .github/helm-tracking/Chart.yaml's tracked Helm chart versions
-# against each chart repository's live index.yaml, weekly.
+# against each chart repository's live index.yaml, weekly. Also compares the CI
+# runner image and the ARC charts (ADR 0006) with their GitHub releases.
 #
 # Replaces Dependabot's "helm" package-ecosystem (see .github/dependabot.yml
 # for why it was removed) — this workflow reads the same tracking Chart.yaml
@@ -42,6 +43,8 @@ jobs:
 
       - name: Check chart versions
         id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }} # GitHub releases API: higher rate limit
         run: python3 scripts/check-helm-chart-versions.py
 
       - name: Ensure tracking label exists
@@ -82,6 +85,16 @@ jobs:
               --body "$body"
           fi
 
+      # The tracking issue can stay open for months, and editing its body notifies nobody. The runner image has a
+      # deadline, so it also gets a comment.
+      - name: Comment when the runner image is behind or could not be checked
+        if: steps.check.outputs.runner_reminder != '' && steps.existing.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ steps.existing.outputs.number }}
+          REMINDER: ${{ steps.check.outputs.runner_reminder }}
+        run: gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$REMINDER"
+
       - name: Close tracking issue if all charts are current
         if: steps.check.outputs.outdated == 'false' && steps.check.outputs.has_errors == 'false' && steps.existing.outputs.number != ''
         env:
@@ -89,5 +102,5 @@ jobs:
           ISSUE_NUMBER: ${{ steps.existing.outputs.number }}
         run: |
           gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --body "All tracked Helm charts are now at their latest available version. Closing."
+            --body "All tracked Helm charts and releases are now at their latest available version. Closing."
           gh issue close "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY"

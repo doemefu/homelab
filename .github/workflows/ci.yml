@@ -56,6 +56,7 @@ jobs:
       policy: ${{ steps.filter.outputs.policy }}
       promrules: ${{ steps.filter.outputs.promrules }}
       logpipeline: ${{ steps.filter.outputs.logpipeline }}
+      cirunner: ${{ steps.filter.outputs.cirunner }}
       yaml: ${{ steps.filter.outputs.yaml }}
       shell: ${{ steps.filter.outputs.shell }}
       workflows: ${{ steps.filter.outputs.workflows }}
@@ -100,6 +101,12 @@ jobs:
               - 'infra/playbooks/42_logging.yml'
               - 'scripts/test-log-pipeline.py'
               - '.github/workflows/ci.yml'
+            cirunner:
+              - 'cluster/ci-runner/**'
+              - 'cluster/values/gha-runner-scale-set*.yaml'
+              - 'infra/playbooks/56_ci_runner.yml'
+              - 'scripts/test-ci-runner-charts.py'
+              - '.github/workflows/ci.yml'
             yaml:
               - '**/*.yml'
               - '**/*.yaml'
@@ -121,6 +128,7 @@ jobs:
               - 'infra/playbooks/**'
               - 'infra/roles/**'
               - 'scripts/check-image-pins.py'
+              - 'scripts/check-helm-chart-versions.py'
               - 'scripts/tests/**'
               - '.github/workflows/ci.yml'
 
@@ -245,7 +253,7 @@ jobs:
           python-version: "3.12"
       - name: Install PyYAML (pinned)
         run: pip install "pyyaml==6.0.3"
-      - name: Unit-test the check
+      - name: Unit-test the check scripts
         run: python3 -m unittest discover -s scripts/tests
       - name: Fail on image references without digest or with a stale comment
         run: python3 scripts/check-image-pins.py
@@ -392,6 +400,53 @@ jobs:
         run: python3 scripts/test-log-pipeline.py
 
   # ---------------------------------------------------------------------------
+  # CI runner charts (#420): scripts/test-ci-runner-charts.py evaluates the Helm
+  # values in 56_ci_runner.yml with Ansible, renders both charts for every
+  # repository and compares the result with the shared values file and the quota.
+  # ansible-core has the version of the ansible-lint job, Helm the one of the log
+  # pipeline job.
+  # ---------------------------------------------------------------------------
+  test-ci-runner-charts:
+    name: Test CI Runner Charts
+    needs: detect-changes
+    if: needs.detect-changes.outputs.cirunner == 'true'
+    runs-on: ubuntu-latest
+    env:
+      HELM_VERSION: v3.22.2
+      KUSTOMIZE_VERSION: v5.4.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install ansible-core (pinned)
+        run: pip install "ansible-core==2.20.4"
+      - name: Install Helm (pinned + checksum-verified)
+        env:
+          HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+        run: |
+          set -euo pipefail
+          asset="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSLO "https://get.helm.sh/${asset}"
+          echo "${HELM_SHA256}  ${asset}" | sha256sum -c -
+          sudo tar -xzf "${asset}" -C /usr/local/bin --strip-components=1 linux-amd64/helm
+          rm -f "${asset}"
+      - name: Install kustomize (pinned + checksum-verified)
+        env:
+          KUSTOMIZE_SHA256: 3669470b454d865c8184d6bce78df05e977c9aea31c30df3c669317d43bcc7a7
+        run: |
+          set -euo pipefail
+          asset="kustomize_${KUSTOMIZE_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/${KUSTOMIZE_VERSION}/${asset}"
+          echo "${KUSTOMIZE_SHA256}  ${asset}" | sha256sum -c -
+          sudo tar -xzf "${asset}" -C /usr/local/bin kustomize
+          rm -f "${asset}"
+      - name: Render the charts and check the result
+        run: python3 scripts/test-ci-runner-charts.py
+
+  # ---------------------------------------------------------------------------
   # Conftest/OPA policies that encode CLAUDE.md non-negotiables. Triggered by
   # cluster/** OR policy/** changes (a policy edit must rerun its own gate).
   # ---------------------------------------------------------------------------
@@ -447,6 +502,7 @@ jobs:
                    cluster/apps/data-service \
                    cluster/ci-runner/shared \
                    cluster/ci-runner/homelab-finance \
+                   cluster/ci-runner/club-assistant \
                    cluster/apps/mcp-hub \
                    cluster/apps/litellm \
                    cluster/apps/n8n \
@@ -483,6 +539,7 @@ jobs:
       - validate-kubernetes-manifests
       - test-prometheus-rules
       - test-log-pipeline
+      - test-ci-runner-charts
       - enforce-cluster-policies
     runs-on: ubuntu-latest
     env:

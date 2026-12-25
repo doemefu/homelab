@@ -1,4 +1,5 @@
-# Second barrier behind maxRunners: one runner pod per repository, no volumes, no Services. While the previous pod is still
+# Second barrier behind maxRunners: one runner pod, no volumes, no Services. A repository with other sizes patches this in
+# its overlay. The numbers are max_runners times the runner's resources in playbook 56. While the previous pod is still
 # terminating, the controller waits 30 s and tries again.
 apiVersion: v1
 kind: ResourceQuota
@@ -7,8 +8,8 @@ metadata:
 spec:
   hard:
     pods: "1"
-    requests.cpu: "1"
-    requests.memory: 3Gi
+    requests.cpu: 500m
+    requests.memory: 256Mi
     requests.ephemeral-storage: 5Gi
     limits.cpu: "3"
     limits.memory: 3Gi
