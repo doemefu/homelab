@@ -575,7 +575,8 @@ All incoming connections are **denied by default**. Only LAN-originating traffic
 | 80, 443 | TCP | HTTP/HTTPS | LAN only | Traefik Ingress |
 | 6443 | TCP | k3s API Server | LAN only | Kubernetes API |
 | 10250 | TCP | kubelet metrics | LAN only | Monitoring |
-| 8472 | UDP | Flannel VXLAN | LAN only | CNI overlay |
+| 8472 | UDP | Flannel VXLAN | LAN only | CNI overlay (default) |
+| 51820 | UDP | Flannel WireGuard | LAN only | CNI overlay, open only with `k3s_flannel_backend: wireguard-native` |
 | 2379-2380 | TCP | etcd | LAN only | Control-Plane only |
 | 9100 | TCP | Node Exporter | LAN only | Prometheus scraping |
 | 9500-9502 | TCP | Longhorn | LAN only | Storage replication |

@@ -31,6 +31,11 @@ base_packages:
 # Heimnetz-Subnetz (für UFW-Regeln)
 lan_subnet: "192.168.1.0/24"
 
+# Pod network between the nodes: "vxlan" (not encrypted) or "wireguard-native" (encrypted).
+# Read by the roles k3s, hardening and mac_tweaks. Never change it outside a maintenance window:
+# DEPLOYMENT.md "Encrypt pod traffic between nodes (WireGuard)".
+k3s_flannel_backend: vxlan
+
 # Backup-Mount (pi5: externer USB/SSD; andere: lokales Verzeichnis)
 storage_backup_dir: "/var/lib/backup"
 storage_backup_mount: "/mnt/backup"

@@ -23,7 +23,17 @@
     proto: "{{ item.proto }}"
     src: "{{ hardening_lan_subnet }}"
     comment: "{{ item.comment }}"
-  loop: "{{ hardening_ufw_lan_ports }}"
+  loop: "{{ hardening_ufw_lan_ports + hardening_ufw_flannel_ports }}"
+
+# Closes the port of the flannel backend that is not in use. No change when the rule does not exist.
+- name: UFW — remove the flannel LAN rule that is not needed
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+    src: "{{ hardening_lan_subnet }}"
+    delete: true
+  loop: "{{ [hardening_flannel_vxlan_rule, hardening_flannel_wireguard_rule] | difference(hardening_ufw_flannel_ports) }}"
 
 # Removing 1883 from hardening_ufw_lan_ports does not remove the rule that earlier runs
 # created on the nodes, so delete it explicitly (homelab#122 phase 0). Once the rule is

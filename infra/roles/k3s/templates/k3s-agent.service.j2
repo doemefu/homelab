@@ -9,6 +9,12 @@ Type=exec
 EnvironmentFile=-/etc/default/k3s
 ExecStartPre=-/sbin/modprobe br_netfilter
 ExecStartPre=-/sbin/modprobe overlay
+{% if k3s_flannel_backend == 'wireguard-native' %}
+ExecStartPre=-/sbin/modprobe wireguard
+# flannel leaves its VXLAN device behind. Its per-node routes are more specific than the WireGuard
+# route, so pod traffic would keep using it.
+ExecStartPre=-/sbin/ip link delete flannel.1
+{% endif %}
 ExecStart=/usr/local/bin/k3s agent \
   --server=https://{{ k3s_server_host }}:6443 \
   --token-file={{ k3s_token_file }} \

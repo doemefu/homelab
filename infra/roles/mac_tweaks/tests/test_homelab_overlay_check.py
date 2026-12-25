@@ -32,6 +32,10 @@ class FakeNode:
     """A MacBook node: answers the script's commands and records restarts."""
 
     def __init__(self, directory):
+        # flannel.1 (vxlan) or flannel-wg (wireguard-native): what the script is told to check.
+        self.check_device = "flannel.1"
+        self.device_name = "flannel.1"
+        self.pod_route = {"dst": "10.42.0.0/24", "gateway": "10.42.0.0"}  # vxlan: one per other node
         self.uptime = 10000.0
         self.device = True
         self.device_up = True
@@ -62,7 +66,7 @@ class FakeNode:
             },
         ]
         if self.device:
-            links.append({"ifname": "flannel.1", "flags": ["UP"] if self.device_up else [], "addr_info": []})
+            links.append({"ifname": self.device_name, "flags": ["UP"] if self.device_up else [], "addr_info": []})
         return links
 
     def routes(self):
@@ -70,7 +74,7 @@ class FakeNode:
         if self.default_route:
             routes.append({"dst": "default", "gateway": "192.168.1.1", "dev": "enx0"})
         if self.device and self.pod_routes:
-            routes.append({"dst": "10.42.0.0/24", "gateway": "10.42.0.0", "dev": "flannel.1"})
+            routes.append({**self.pod_route, "dev": self.device_name})
         return routes
 
     def run(self, argv, timeout):
@@ -104,7 +108,7 @@ class FakeNode:
             self.uptime = float(at)
         config = mod.Config(
             node="mba2",
-            device="flannel.1",
+            device=self.check_device,
             pod_cidr="10.42.0.0/16",
             node_ip="192.168.1.16",
             api_host="192.168.1.61",
@@ -393,6 +397,28 @@ class OverlayCheckTest(unittest.TestCase):
         self.node.api = False
         self.node.check(10180)
         self.assertIn("no restart: api_unreachable", self.node.log)
+
+    def use_wireguard(self):
+        self.node.check_device = self.node.device_name = "flannel-wg"
+        self.node.pod_route = {"dst": "10.42.0.0/16", "scope": "link"}  # one route for the whole pod CIDR
+
+    def test_19_wireguard_device_is_up(self):
+        self.use_wireguard()
+        self.assertEqual(self.node.check(), 0)
+        self.assertEqual(self.node.metric("up"), 1)
+        self.assertEqual(self.node.restarts, [])
+
+    def test_19b_missing_wireguard_device_is_healed(self):
+        self.use_wireguard()
+        self.go_down(10000)
+        self.node.check(10180)
+        self.assertEqual(self.node.metric("up"), 0)
+        self.assertEqual(self.node.restarts, [10180])
+
+    def test_19c_device_of_the_other_backend_is_down(self):
+        self.node.check_device = "flannel-wg"  # the node still has flannel.1 with its routes
+        self.assertEqual(self.node.check(), 0)
+        self.assertEqual(self.node.metric("up"), 0)
 
 
 if __name__ == "__main__":

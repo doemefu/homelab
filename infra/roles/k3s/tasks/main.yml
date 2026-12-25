@@ -1,4 +1,17 @@
 ---
+- name: Check the flannel backend name
+  ansible.builtin.assert:
+    that: k3s_flannel_backend in ['vxlan', 'wireguard-native']
+    fail_msg: "k3s_flannel_backend must be vxlan or wireguard-native, not '{{ k3s_flannel_backend }}'"
+    quiet: true
+
+# Runs before any change, and also with --check, so a dry run proves it for every node.
+- name: Check that the running kernel has the WireGuard module
+  ansible.builtin.command: modinfo --field filename wireguard
+  changed_when: false
+  check_mode: false
+  when: k3s_flannel_backend == 'wireguard-native'
+
 - name: K3s installierte Version prüfen
   ansible.builtin.command: /usr/local/bin/k3s --version
   register: k3s_installed_version
