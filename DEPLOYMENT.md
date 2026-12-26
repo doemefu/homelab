@@ -4575,7 +4575,7 @@ Self-hosted GitHub Actions runners for **private** repositories with Actions Run
 5. **Check** (Claude): `kubectl -n ci-finance-system get pods -o wide` shows the controller and one listener `Running`, not on mba2. The repository's Settings → Actions → Runners page shows the scale set `homelab-cluster`.
 6. **Isolation test** (Claude), see below. Any failure stops the rollout.
 7. **Pilot** (Claude): set `CI_RUNNER`, start one normal run, and compare time, skipped tests and cache restore with a hosted run. Check:
-   - the init container: `kubectl -n ci-finance logs <pod> -c wait-for-network-policy` says how long the policy took and whether the node and the API were reachable before (`no` only means that the policy was faster than the first probe);
+   - the init container: `kubectl -n ci-finance logs <pod> -c wait-for-network-policy` says how long the policy took and whether the node and the API were reachable before (`no` only means that the policy was faster than the first probe, but `api=yes` should show up in at least one run: a wrong `API_IP` would always look blocked);
    - the pod has the label the anti-affinity uses: `kubectl -n ci-finance get pods -l actions-ephemeral-runner=True`;
    - `oom_score` on mba2, runner processes compared with the other pods, and the latency of the Longhorn volumes during the run;
    - afterwards no runner pod is left, and auth-service and PostgreSQL show no restarts.
@@ -4651,12 +4651,12 @@ gh workflow run runner-isolation.yml -R doemefu/homelab-finance -f pod_ip="$POD_
 gh run list -R doemefu/homelab-finance --workflow runner-isolation.yml -L 1    # then: gh run view <id> --log
 ```
 
-`longhorn-manager` is the target on mba2 because it always runs there and no NetworkPolicy protects it. A pod with its own ingress policy (auth-service, data-service, coroot-node-agent, fluent-bit, victoria-logs) prints `blocked` even if the runner's policy does not work.
+`longhorn-manager` runs on every storage node, and its result depends only on the runner's policy. Do not pick another pod: one with its own ingress policy can print `blocked` for a different reason.
 
 | Target | Must be |
 |---|---|
 | Kubernetes API (Service and raspi5), SSH and kubelet of all three nodes, services on mba1 (192.168.1.66), the router's LAN address | `blocked` |
-| PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP. auth-service alone proves nothing, because it has its own ingress policy; PostgreSQL has none | `blocked` |
+| PostgreSQL and auth-service by Service name, PostgreSQL also by pod IP. auth-service alone is not sufficient evidence; the PostgreSQL targets are | `blocked` |
 | A pod on mba2 itself, by pod IP (traffic that never leaves the node) | `blocked` |
 | `github.com` on ports 22 and 80 (only 443 is allowed) | `blocked` |
 | The router's public address, looked up during the run, masked and never printed | `blocked` |
