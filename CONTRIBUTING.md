@@ -46,6 +46,7 @@ Follow this loop for **every change** to this repository:
 | n8n runtime | `infra/playbooks/52_n8n.yml`, `cluster/apps/n8n/` | `52_n8n.yml` |
 | LiteLLM runtime | `infra/playbooks/53_litellm.yml`, `cluster/apps/litellm/` | `53_litellm.yml` |
 | Open WebUI / Club Assistant runtime | `infra/playbooks/54_club_assistant.yml`, `cluster/apps/open-webui/` | `54_club_assistant.yml` |
+| Self-hosted CI runner (optional) | `infra/playbooks/56_ci_runner.yml`, `cluster/ci-runner/`, `cluster/values/gha-runner-scale-set*.yaml` | `56_ci_runner.yml` |
 | App secrets / DB bootstrap | `infra/playbooks/59_app_services.yml` | `59_app_services.yml` |
 | Flux GitOps | `cluster/apps/{auth-service,device-service,furchert-ch,data-service,mcp-hub}/`, `cluster/flux-system/apps-sync.yaml` | manual `kubectl apply` |
 | Node inventory / IPs | `infra/inventory/hosts.yml` | - |
@@ -186,7 +187,7 @@ ansible-playbook infra/playbooks/00_bootstrap.yml \
 
 - **Helm values**: All overrides in `cluster/values/<chart-name>.yaml` — nothing inline in playbooks
 - **Pinned versions**: NO `latest` for images, charts, or k3s — always pin versions
-- **Namespaces**: Only these are permitted: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system`
+- **Namespaces**: Only these are permitted: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system`, and the CI runner pairs `ci-finance`, `ci-finance-system`, `ci-club`, `ci-club-system` (ADR 0006); the enforced list is `policy/kubernetes/namespace-allowlist.rego`
 - **ServiceMonitors**: Must live in `monitoring` namespace with label `release: kube-prometheus-stack` — never in `apps`
 - **Resource limits**: REQUIRED for all workloads in `apps` namespace
 

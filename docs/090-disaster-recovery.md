@@ -113,6 +113,8 @@ cluster and restore application data from the Mac dumps.
    `55_club_mcp.yml`; restore the n8n and Open WebUI PVC archives (`DEPLOYMENT.md` "Restore
    paths") and the Grafana archive (same helper-pod pattern as "App-data backups to the operator's
    Mac (#64)", restore test (b), but into the live volume — no runbook yet, §4).
+   If the CI runner was installed: delete the variables `CI_RUNNER` first, then run `56_ci_runner.yml`
+   and the isolation test (`DEPLOYMENT.md` "CI runner"). It is not needed for recovery.
 7. Flux — nothing about it survives (its own deploy key and Secret died with the cluster):
    1. `kubectl apply -f cluster/flux-system/gotk-components.yaml`, wait until the `flux-system`
       Deployments are available.

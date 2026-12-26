@@ -39,6 +39,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 | `monitoring` | Prometheus, Grafana, Alertmanager, ServiceMonitors | Ansible/Helm |
 | `apps` | Application workloads + shared infrastructure (PostgreSQL, InfluxDB, Mosquitto, n8n, LiteLLM, Open WebUI) | Mixed |
 | `flux-system` | Flux CD controllers | Flux (self-managed) |
+| `ci-finance`, `ci-finance-system`, `ci-club`, `ci-club-system` | Optional CI runner (ADR 0006); exist only after playbook 56, the `ci-club` pair once `club-assistant` is enabled | Ansible |
 
 ---
 
@@ -105,6 +106,7 @@ directly to the backing Service per the rules in 40_platform.yml.
 | **Observability** | kube-prometheus-stack, ServiceMonitors, Alertmanager→Discord, coroot-node-agent egress metrics (NM-2, spike-gated), pod logs in VictoriaLogs via Fluent Bit (#120) | `infra/playbooks/41_monitoring.yml`, `42_logging.yml`, `cluster/values/{kube-prometheus-stack,victoria-logs-single,fluent-bit}.yaml`, `cluster/monitoring/{coroot-node-agent,logging}/` |
 | **Shared Infrastructure** | PostgreSQL 17, InfluxDB 2, Mosquitto 2 (+ exporters) | `infra/playbooks/50_apps_infra.yml`, `cluster/values/{postgresql,influxdb2}.yaml` |
 | **App Runtimes** | n8n, LiteLLM, Open WebUI (Club Assistant) | `infra/playbooks/52_n8n.yml`, `53_litellm.yml`, `54_club_assistant.yml` |
+| **CI runner (optional)** | Self-hosted GitHub Actions runner for private repositories, standby, not Flux | `infra/playbooks/56_ci_runner.yml`, `cluster/ci-runner/` |
 | **App Secrets/Bootstrap** | Auth/device/n8n/litellm secrets + DB bootstrap | `infra/playbooks/59_app_services.yml` |
 | **GitOps** | Flux CD sync + image automation for auth-service/device-service/furchert-ch/data-service/mcp-hub | `cluster/flux-system/apps-sync.yaml`, `cluster/apps/{auth-service,device-service,furchert-ch,data-service,mcp-hub}` |
 | **Backup** | Restic node backups (daily 03:00) + Longhorn recurring volume snapshots (daily 02:00, retain 7, `groups: [default]`, Prometheus TSDB excluded into the `metrics` group, trimmed nightly instead — #101, #106) + manual app-data dumps and restic repository copies to the operator's Mac (#64, #91) | `infra/roles/storage/`, `infra/playbooks/10_base.yml`, `infra/playbooks/30_longhorn.yml`, `scripts/backup-app-data.sh`, `scripts/copy-restic-repo.sh` |
@@ -220,7 +222,7 @@ Services available for in-cluster consumption via Kubernetes DNS.
 | **Secrets** | SOPS + age encryption; no plaintext in git; age key stored outside repo |
 | **Container Images** | No `:latest` tags anywhere; the platform images (list: CONTRIBUTING.md) are pinned by tag **and** SHA-256 digest (`repo:tag@sha256:...`, #57) — see CONTRIBUTING.md § "Digest-Pinned Platform Images" |
 | **External Exposure** | Exclusively via Cloudflare Tunnel (no public IPs, no port forwarding) |
-| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system` |
+| **Namespaces** | Isolated: `platform`, `longhorn-system`, `monitoring`, `apps`, `flux-system`; optional `ci-*` pairs for the CI runner (ADR 0006) |
 | **Storage** | Longhorn default (RF=2), local-path non-default fallback |
 | **Access Control** | No cluster-admin ServiceAccounts in `apps` namespace |
 
