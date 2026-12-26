@@ -1,0 +1,126 @@
+# Runner scale set (chart gha-runner-scale-set), shared by every registered repository.
+# infra/playbooks/56_ci_runner.yml adds the per-repository values: githubConfigUrl, runnerScaleSetName, maxRunners,
+# controllerServiceAccount, and for the runner pod the resources, the size of the work volume and the anti-affinity.
+# scripts/test-ci-runner-charts.py checks the merged result in CI. Decisions: docs/adr/0006-self-hosted-ci-runner.md.
+
+# Secret in the runner namespace, written by the playbook. Runner pods have no service-account token and do not mount it.
+githubConfigSecret: github-app
+
+# minRunners stays unset (0): a runner pod exists only while a job runs.
+
+listenerTemplate:
+  spec:
+    # Never on the runner's node: the listener holds the GitHub App key, and repository code runs on mba2.
+    affinity:
+      nodeAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          nodeSelectorTerms:
+            - matchExpressions:
+                - key: kubernetes.io/hostname
+                  operator: NotIn
+                  values: ["mba2"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: listener # the name is fixed by the controller
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+
+template:
+  spec:
+    priorityClassName: ci-runner
+    automountServiceAccountToken: false
+    enableServiceLinks: false
+    # mba2 only: mba1 carries PostgreSQL and most Longhorn volumes, raspi5 is the control plane on an SD card.
+    nodeSelector:
+      kubernetes.io/arch: amd64
+      kubernetes.io/hostname: mba2
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1001
+      runAsGroup: 1001
+      fsGroup: 1001
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: runner # the name is fixed by the controller
+        # Pinned 2.339.1 (index digest, amd64 + arm64), resolved 2026-12-21 from ghcr.io.
+        # Update within 30 days of a newer release, or GitHub may send no more jobs (DEPLOYMENT.md "CI runner", "Updates").
+        image: &runner_image ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
+        command: ["/home/runner/run.sh"]
+        securityContext: &runner_security
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        # The playbook adds `resources` per repository (ci_runner_repositories).
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+    initContainers:
+      # The policy controller programs a new pod only some seconds after its start. This container holds the job back until
+      # the network policy works. Two targets must be blocked: the kubelet of the pod's own node (traffic that stays on the
+      # node) and the Kubernetes API Service (traffic that leaves it). Without the policy the kubelet answers only while it
+      # runs and while the host firewall admits the pod range (role hardening). The policy controller is part of the same
+      # k3s-agent, so a stopped agent could look like a working policy; the API Service does not depend on that agent.
+      # Fails closed. A probe counts only when public HTTPS works at the same time, so a missing tool or a pod without any
+      # network never looks like a working policy. After WAIT_SECONDS it gives up; ARC then starts a new pod.
+      - name: wait-for-network-policy
+        image: *runner_image
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            open() { timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null; }
+            for ip in "$HOST_IP" "$API_IP"; do
+              [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "HOST_IP or API_IP is not an IPv4 address"; exit 1; }
+            done
+            blocked=0 node=no api=no
+            SECONDS=0
+            while [ "$SECONDS" -lt "$WAIT_SECONDS" ]; do
+              reached=no
+              if open "$HOST_IP" 10250; then node=yes reached=yes; fi
+              if open "$API_IP" "$API_PORT"; then api=yes reached=yes; fi
+              if [ "$reached" = no ] && open api.github.com 443; then blocked=$((blocked + 1)); else blocked=0; fi
+              if [ "$blocked" -ge 3 ]; then break; fi
+              sleep 1
+            done
+            echo "reachable at least once: node=$node api=$api"
+            if [ "$blocked" -ge 3 ]; then echo "network policy is effective after ${SECONDS} s"; exit 0; fi
+            echo "node or API still reachable, or no public HTTPS, after ${WAIT_SECONDS} s"
+            exit 1
+        env:
+          - name: HOST_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+          - name: API_IP # Service kubernetes.default
+            value: "10.43.0.1"
+          - name: API_PORT
+            value: "443"
+          - name: WAIT_SECONDS
+            value: "60"
+        securityContext: *runner_security
+        resources: # below the smallest runner, so quotas do not change
+          requests:
+            cpu: 50m
+            memory: 32Mi
+            ephemeral-storage: 10Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
+            ephemeral-storage: 50Mi
+    volumes:
+      - name: work
+        emptyDir: {} # the playbook adds sizeLimit per repository

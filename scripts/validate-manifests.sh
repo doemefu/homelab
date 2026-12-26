@@ -43,6 +43,9 @@ else
   for d in cluster/apps/auth-service \
            cluster/apps/device-service \
            cluster/apps/data-service \
+           cluster/ci-runner/shared \
+           cluster/ci-runner/homelab-finance \
+           cluster/ci-runner/club-assistant \
            cluster/apps/mcp-hub \
            cluster/apps/litellm \
            cluster/apps/n8n \

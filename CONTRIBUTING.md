@@ -329,6 +329,13 @@ the same tracking chart for over three months without ever opening a
 PR despite real available updates — see `.github/dependabot.yml`'s
 comment block for the investigation.)
 
+The same workflow compares the CI runner image and the ARC charts (ADR 0006)
+with their GitHub releases. Their pins are read from where they are used
+(`cluster/values/gha-runner-scale-set.yaml`, `ci_runner_chart_version` in
+`56_ci_runner.yml`), so they have no entry in the tracking chart. An outdated
+runner image also gets a comment with a date, because GitHub stops serving old
+runners (`DEPLOYMENT.md` "CI runner", "Updates").
+
 **When that issue appears:**
 
 1. Read the comment above the outdated dependency in

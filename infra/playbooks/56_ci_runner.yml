@@ -1,0 +1,217 @@
+---
+# Self-hosted GitHub Actions runners for private repositories (Actions Runner Controller)
+# Decision: docs/adr/0006-self-hosted-ci-runner.md, runbook: DEPLOYMENT.md "CI runner"
+#
+# Optional component: nothing in the cluster depends on it, Flux does not manage it, no other playbook includes it.
+#
+# Prerequisites:
+#   - 20_k3s.yml completed (~/.kube/homelab.yaml exists)
+#   - one GitHub App per enabled repository, installed on that repository only, and its three SOPS variables (names below)
+#
+# Run: ansible-playbook infra/playbooks/56_ci_runner.yml
+#
+# Per repository: namespace <system_namespace> (controller, listener) and namespace <runner_namespace> (runner pods),
+# both from cluster/ci-runner/<name>/. Each controller watches only its own runner namespace, so there is no ClusterRole.
+- name: CI Runner — Actions Runner Controller
+  hosts: k3s_server
+  gather_facts: false
+  run_once: true
+  vars:
+    kubeconfig: "{{ lookup('env', 'HOME') }}/.kube/homelab.yaml"
+    # Controller and scale set must have the same version. A change here needs the upgrade runbook (CRDs).
+    ci_runner_chart_version: "0.15.1"
+    ci_runner_chart_registry: oci://ghcr.io/actions/actions-runner-controller-charts
+    ci_runner_manifest_dir: "{{ playbook_dir }}/../../cluster/ci-runner"
+    ci_runner_values_dir: "{{ playbook_dir }}/../../cluster/values"
+    # One entry per PRIVATE repository. `label` is the workflow's runs-on value.
+    # SOPS variables per entry: <credential_prefix>_app_id, _app_installation_id, _app_private_key.
+    # `enabled: false` skips the entry. It does not remove a runner that is already installed.
+    # `max_runners` and `resources` must fit the ResourceQuota in cluster/ci-runner/<name>/. ephemeral-storage covers the
+    # work directory, container layer and logs; the kubelet measures it periodically and evicts the pod. The image comes
+    # on top. The requests for memory and disk are low on purpose, so that a large run is the first to go when the node
+    # runs short (ADR 0006, "Memory" and "Disk budget on mba2").
+    # `anti_affinity_namespace` (optional): never on one node together with a runner pod of that namespace. One side is
+    # enough, the scheduler applies it in both directions.
+    ci_runner_repositories:
+      - name: homelab-finance
+        enabled: true
+        github_repository: doemefu/homelab-finance
+        label: homelab-cluster
+        system_namespace: ci-finance-system
+        runner_namespace: ci-finance
+        credential_prefix: ci_runner_finance
+        max_runners: 1
+        anti_affinity_namespace: ci-club
+        work_size_limit: 4Gi
+        resources:
+          requests: {cpu: 500m, memory: 256Mi, ephemeral-storage: 100Mi}
+          limits: {cpu: "3", memory: 3Gi, ephemeral-storage: 5Gi} # one of the four threads of mba2 stays free
+      - name: club-assistant
+        enabled: false
+        github_repository: doemefu/club-assistant
+        label: homelab-cluster
+        system_namespace: ci-club-system
+        runner_namespace: ci-club
+        credential_prefix: ci_runner_club
+        max_runners: 2
+        work_size_limit: 2Gi
+        resources:
+          requests: {cpu: 250m, memory: 256Mi, ephemeral-storage: 100Mi}
+          limits: {cpu: "1", memory: 1Gi, ephemeral-storage: 3Gi}
+    # The only repository list that tasks loop over.
+    ci_runner_active: "{{ ci_runner_repositories | selectattr('enabled') | list }}"
+
+  pre_tasks:
+    - name: Check that helm_binary is Helm 3 (#36)
+      ansible.builtin.import_tasks: tasks/helm-v3-preflight.yml
+      tags: [always]
+
+  tasks:
+    - name: Check that the GitHub App variables exist
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.vars', item.0.credential_prefix + item.1, default='') | string | length > 0
+        fail_msg: >-
+          {{ item.0.credential_prefix }}{{ item.1 }} is missing or empty. Create the GitHub App and add its
+          three SOPS variables first (DEPLOYMENT.md "CI runner").
+        quiet: true
+      loop: "{{ ci_runner_active | product(['_app_id', '_app_installation_id', '_app_private_key']) | list }}"
+      loop_control:
+        label: "{{ item.0.credential_prefix }}{{ item.1 }}"
+      delegate_to: localhost
+
+    # Anyone may open a pull request against a public repository, and its code would run on the cluster.
+    # Without credentials GitHub answers 200 for a public repository and 404 for a private one.
+    - name: Check that the repository is not public
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ item.github_repository }}"
+        status_code: [404]
+      check_mode: false
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.github_repository }}"
+      delegate_to: localhost
+
+    # Helm never updates CRDs, so changing the version in place would leave the old CRDs behind.
+    - name: Read the installed controller release
+      kubernetes.core.helm_info:
+        name: "{{ item.system_namespace }}"
+        release_namespace: "{{ item.system_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+        binary_path: "{{ helm_binary }}"
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: ci_runner_installed
+      delegate_to: localhost
+
+    - name: Stop when the chart version would change in place
+      ansible.builtin.assert:
+        that:
+          - ci_runner_installed_chart in ['', 'gha-runner-scale-set-controller-' + ci_runner_chart_version]
+        fail_msg: >-
+          {{ item.item.name }} runs {{ ci_runner_installed_chart }}. Changing the version needs an uninstall first,
+          see DEPLOYMENT.md "CI runner", section "Updates".
+        quiet: true
+      vars:
+        ci_runner_installed_chart: "{{ (item.status | default({}, true)).chart | default('') }}"
+      loop: "{{ ci_runner_installed.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      delegate_to: localhost
+
+    - name: Create the PriorityClass
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        definition: "{{ lookup('kubernetes.core.kustomize', dir=ci_runner_manifest_dir + '/shared') }}"
+      delegate_to: localhost
+
+    # The network policies exist before the first runner pod can start.
+    - name: Create namespaces, network policies and quota
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        definition: "{{ lookup('kubernetes.core.kustomize', dir=ci_runner_manifest_dir + '/' + item.name) }}"
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: localhost
+
+    - name: Create the GitHub App Secret
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig }}"
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: github-app
+            namespace: "{{ item.runner_namespace }}"
+          type: Opaque
+          stringData:
+            github_app_id: "{{ lookup('ansible.builtin.vars', item.credential_prefix + '_app_id') | string }}"
+            github_app_installation_id: "{{ lookup('ansible.builtin.vars', item.credential_prefix + '_app_installation_id') | string }}"
+            github_app_private_key: "{{ lookup('ansible.builtin.vars', item.credential_prefix + '_app_private_key') }}"
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+      diff: false
+      delegate_to: localhost
+
+    # `values` holds file and per-repository values merged: with values_files the module's change check ignores `values`
+    # and would report a change, and create a new release revision, on every run.
+    - name: Deploy the controller
+      kubernetes.core.helm:
+        name: "{{ item.system_namespace }}"
+        chart_ref: "{{ ci_runner_chart_registry }}/gha-runner-scale-set-controller"
+        chart_version: "{{ ci_runner_chart_version }}"
+        release_namespace: "{{ item.system_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+        binary_path: "{{ helm_binary }}"
+        values: >-
+          {{ lookup('ansible.builtin.file', ci_runner_values_dir + '/gha-runner-scale-set-controller.yaml') | from_yaml
+             | combine({'fullnameOverride': 'arc-controller',
+                        'serviceAccount': {'name': 'arc-controller'},
+                        'flags': {'watchSingleNamespace': item.runner_namespace}}, recursive=true) }}
+        wait: true
+        wait_timeout: "5m"
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: localhost
+
+    - name: Deploy the runner scale set
+      kubernetes.core.helm:
+        name: "{{ item.label }}"
+        chart_ref: "{{ ci_runner_chart_registry }}/gha-runner-scale-set"
+        chart_version: "{{ ci_runner_chart_version }}"
+        release_namespace: "{{ item.runner_namespace }}"
+        kubeconfig: "{{ kubeconfig }}"
+        binary_path: "{{ helm_binary }}"
+        values: >-
+          {{ ci_runner_shared_values
+             | combine({'githubConfigUrl': 'https://github.com/' + item.github_repository,
+                        'runnerScaleSetName': item.label,
+                        'maxRunners': item.max_runners,
+                        'controllerServiceAccount': {'name': 'arc-controller',
+                                                     'namespace': item.system_namespace},
+                        'template': {'spec': ci_runner_pod_sizes | combine(ci_runner_pod_affinity)}},
+                       recursive=true) }}
+      vars:
+        ci_runner_shared_values: "{{ lookup('ansible.builtin.file', ci_runner_values_dir + '/gha-runner-scale-set.yaml') | from_yaml }}"
+        ci_runner_shared_pod: "{{ ci_runner_shared_values.template.spec }}"
+        # combine replaces lists, so the only container and the only volume are merged here, not in `values`.
+        ci_runner_pod_sizes:
+          containers: "{{ [ci_runner_shared_pod.containers[0] | combine({'resources': item.resources})] }}"
+          volumes: "{{ [ci_runner_shared_pod.volumes[0] | combine({'emptyDir': {'sizeLimit': item.work_size_limit}})] }}"
+        # ARC sets this label on every runner pod (0.15.1: newEphemeralRunnerPod in resourcebuilder.go). Check it again
+        # when the chart version changes.
+        ci_runner_pod_affinity: >-
+          {{ {'affinity': {'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [
+                {'namespaces': [item.anti_affinity_namespace],
+                 'labelSelector': {'matchLabels': {'actions-ephemeral-runner': 'True'}},
+                 'topologyKey': 'kubernetes.io/hostname'}]}}}
+             if item.anti_affinity_namespace is defined else {} }}
+      loop: "{{ ci_runner_active }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: localhost

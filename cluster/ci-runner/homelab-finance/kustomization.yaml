@@ -1,0 +1,7 @@
+# Namespaces of one registered repository; applied by infra/playbooks/56_ci_runner.yml, never by Flux.
+# Another private repository: copy this directory, change the two namespace names, and follow DEPLOYMENT.md "CI runner".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - system
+  - runner

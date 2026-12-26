@@ -1,0 +1,12 @@
+# CI runs give way to everything else: a pod without a PriorityClass has priority 0 and may preempt a runner. Under disk
+# pressure the kubelet first evicts pods that use more than they requested, then goes by priority; the runner's small disk
+# request puts it in the first group. The kernel's OOM killer does not know priorities at all; there the small memory
+# request counts (ADR 0006, "Memory"). preemptionPolicy Never: a runner that does not fit stays Pending.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: ci-runner
+value: -1000
+globalDefault: false
+preemptionPolicy: Never
+description: Self-hosted CI runner pods (docs/adr/0006-self-hosted-ci-runner.md). Lowest priority, never preempts.
