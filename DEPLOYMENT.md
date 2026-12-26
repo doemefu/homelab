@@ -218,7 +218,8 @@ kubectl get nodes -o wide          # raspi5 Ready with the new version within ~2
    no longer sees a change — restart k3s/k3s-agent by hand in that case.
 8. After the last node, re-run the NetworkPolicy checks #2, #4 and #5 of "data-service NetworkPolicy
    (#127)" and #2-#4 of "auth-service NetworkPolicy (#127)" (the upgrade replaces the embedded policy
-   controller).
+   controller). If a CI runner is installed, also run "CI runner", "Isolation test", for every registered
+   repository.
 9. After the last node, and after any apt run in the same window, run the stale-engine check of "Stale
    engines after an iscsid restart (#362)" again. The k3s restart itself does not invalidate Longhorn
    engines; an `iscsid` restart does (needrestart after an apt upgrade, an `open-iscsi` package upgrade).
@@ -284,8 +285,9 @@ The kube-apiserver on raspi5 writes an audit log to `/var/log/k3s-audit/audit.lo
 
 #### Pod Security Admission (#160)
 
-The four namespaces created by the playbooks carry Pod Security Admission labels for the `baseline`
-profile in `warn` and `audit` mode. Nothing is enforced yet.
+The namespaces created by the playbooks `40`, `41` and `50` carry Pod Security Admission labels for the
+`baseline` profile in `warn` and `audit` mode. Nothing is enforced in them yet. The optional CI runner
+namespaces (`ci-*`, `56_ci_runner.yml`, ADR 0006) are the exception: they enforce `restricted`.
 
 | Namespace | Set by | Labels | Workloads that violate baseline (2026-11-03, offline check of the pinned charts and manifests) |
 |---|---|---|---|
@@ -293,7 +295,7 @@ profile in `warn` and `audit` mode. Nothing is enforced yet.
 | `platform` | `40_platform.yml` | warn + audit `baseline`, `v1.32` | none |
 | `monitoring` | `41_monitoring.yml` | warn + audit `baseline`, `v1.32` | `kube-prometheus-stack-prometheus-node-exporter` (hostNetwork, hostPID, hostPath, hostPort 9100); `coroot-node-agent` (privileged, hostPID, hostPath; approved, NM-2) |
 
-- **Effect:** admission never rejects a pod. `warn` returns a warning when a workload is created or
+- **Effect:** in these three namespaces admission never rejects a pod. `warn` returns a warning when a workload is created or
   updated, so existing pods are not re-evaluated. `audit` adds a `pod-security.kubernetes.io/audit-violations`
   annotation to that request's audit event (the API audit log above) and counts it in
   `pod_security_evaluations_total{mode="audit"}`.
@@ -307,8 +309,9 @@ profile in `warn` and `audit` mode. Nothing is enforced yet.
   period. For `monitoring`, either set `enforce: privileged` explicitly or move the
   violators out first. `restricted` comes later, per workload. Every new workload in `apps` and
   `platform` has to stay baseline-clean.
-- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks. Raise them
-  (and the `enforce-version` in the live check) with the next k3s minor upgrade.
+- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks and in
+  `cluster/ci-runner/base/{runner,system}/namespace.yaml`. Raise them (and the `enforce-version` in the live
+  check) with the next k3s minor upgrade.
 - **Rollback:** a revert does not remove labels, because the playbooks patch namespaces with a merge.
   Run `kubectl label ns apps platform monitoring pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
 
@@ -4692,7 +4695,7 @@ Setting `enabled` back to `false` only makes the playbook skip the repository. T
 1. Repeat the disk and memory calculation of ADR 0006 and decide which runners may run at the same time (`anti_affinity_namespace` takes one namespace today). Then check who can push to the repository: each of them can run code on mba2.
 2. Copy `cluster/ci-runner/club-assistant/`, change the namespace names and the quota, and add both namespaces to `policy/kubernetes/namespace-allowlist.rego` and the directory to `scripts/validate-manifests.sh` and the conftest list in `.github/workflows/ci.yml`.
 3. Add an entry to `ci_runner_repositories` in playbook 56, with its own sizes and `credential_prefix`. Create a **new** GitHub App for it; never install one App on two repositories.
-4. Give the repository the `runs-on` line and its own `runner-isolation.yml`.
+4. Give the repository the `runs-on` line (with the job's own hosted label as the fallback) and its own `runner-isolation.yml`.
 
 The name of a private repository becomes public with these files, because this repository is public.
 

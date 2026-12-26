@@ -98,7 +98,8 @@ fresh node and bump the pattern first.
 ### 3.3 S3 — the whole cluster
 
 A restored datastore would point at Longhorn volumes that no longer exist, so build a **fresh**
-cluster and restore application data from the Mac dumps.
+cluster and restore application data from the Mac dumps. If a repository uses the optional CI runner, delete
+its variable `CI_RUNNER` first; otherwise its jobs wait during the whole rebuild.
 
 1. Reinstall all three nodes; `00_bootstrap.yml` per node.
 2. `10_base.yml`, `20_k3s.yml`, `30_longhorn.yml`.
@@ -130,6 +131,8 @@ cluster and restore application data from the Mac dumps.
    token store and the Outlook account" (m)).
 9. Verify every public hostname and the backup jobs (restic run, Longhorn recurring jobs), then
    take a fresh app-data dump and restic copy.
+10. Optional, only if the CI runner was installed: `56_ci_runner.yml` and the isolation test
+    (`DEPLOYMENT.md` "CI runner"). The test needs the apps from step 7.
 
 ## 4. Gaps — not recoverable today
 
