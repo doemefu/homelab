@@ -36,7 +36,7 @@ spec:
           # or CLUB_MCP_VERSION differs from the tag. Bump both by PR after each CI build of the club-assistant repo
           # (club-mcp-build.yml): tag + multi-arch index digest (linux/amd64 + linux/arm64) from the merge job.
           # Format: ghcr.io/doemefu/club-assistant-mcp:main-<YYYYMMDDTHHMMSS>@sha256:<index digest>
-          image: ghcr.io/doemefu/club-assistant-mcp:main-20261028T092351@sha256:599d8371f968ec496f7e15742d911db6771d1b22b554e5f4474fb49727baca19
+          image: ghcr.io/doemefu/club-assistant-mcp:main-20261226T103222@sha256:ee92ce2e50d8129335e0739b9c3fb11e156a4d01350dcb748dbb54fbd9bcf43b
           ports:
             - name: mcp
               containerPort: 8083
@@ -47,7 +47,7 @@ spec:
               value: "Europe/Zurich"
             # Must equal the image tag above (reported to the gateway as server_version, contract §2).
             - name: CLUB_MCP_VERSION
-              value: "main-20261028T092351"
+              value: "main-20261226T103222"
             - name: CLUB_MCP_PUBLIC_HOST
               value: "club-mcp.furchert.ch"
             - name: CLUB_MCP_RESOURCE
@@ -68,6 +68,9 @@ spec:
               value: "/etc/club-mcp/secrets"
             - name: CLUB_MCP_GATEWAY_URL
               value: "http://n8n.apps.svc.cluster.local/webhook/club-mcp-gateway"
+            # Host of the club website: shown in the edit address of a WordPress draft, never called by this server.
+            - name: CLUB_MCP_WP_HOST
+              value: "www.rcrj.ch"
             - name: LOG_LEVEL
               value: "INFO"
           securityContext:
