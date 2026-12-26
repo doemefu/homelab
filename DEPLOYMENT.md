@@ -295,7 +295,7 @@ namespaces (`ci-*`, `56_ci_runner.yml`, ADR 0006) are the exception: they enforc
 | `platform` | `40_platform.yml` | warn + audit `baseline`, `v1.32` | none |
 | `monitoring` | `41_monitoring.yml` | warn + audit `baseline`, `v1.32` | `kube-prometheus-stack-prometheus-node-exporter` (hostNetwork, hostPID, hostPath, hostPort 9100); `coroot-node-agent` (privileged, hostPID, hostPath; approved, NM-2) |
 
-- **Effect:** admission never rejects a pod. `warn` returns a warning when a workload is created or
+- **Effect:** in these three namespaces admission never rejects a pod. `warn` returns a warning when a workload is created or
   updated, so existing pods are not re-evaluated. `audit` adds a `pod-security.kubernetes.io/audit-violations`
   annotation to that request's audit event (the API audit log above) and counts it in
   `pod_security_evaluations_total{mode="audit"}`.
@@ -309,8 +309,9 @@ namespaces (`ci-*`, `56_ci_runner.yml`, ADR 0006) are the exception: they enforc
   period. For `monitoring`, either set `enforce: privileged` explicitly or move the
   violators out first. `restricted` comes later, per workload. Every new workload in `apps` and
   `platform` has to stay baseline-clean.
-- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks. Raise them
-  (and the `enforce-version` in the live check) with the next k3s minor upgrade.
+- **Version pin:** the `-version` labels pin the policy to `v1.32` in the three namespace tasks and in
+  `cluster/ci-runner/base/{runner,system}/namespace.yaml`. Raise them (and the `enforce-version` in the live
+  check) with the next k3s minor upgrade.
 - **Rollback:** a revert does not remove labels, because the playbooks patch namespaces with a merge.
   Run `kubectl label ns apps platform monitoring pod-security.kubernetes.io/warn- pod-security.kubernetes.io/warn-version- pod-security.kubernetes.io/audit- pod-security.kubernetes.io/audit-version-`.
 
